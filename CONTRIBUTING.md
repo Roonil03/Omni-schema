@@ -86,6 +86,8 @@ For a new format, update [registration](./internal/codec/registry.go), [identifi
 
 ## Run checks
 
+The race detector requires cgo to be enabled and, on systems other than macOS, a suitable C compiler. See the [Go race detector requirements](https://go.dev/doc/articles/race_detector#Requirements) for supported platforms and Windows compiler requirements.
+
 Format changed Go files, then run all package tests, the race detector [check for unsafe concurrent memory access], and static checks [checks without running the server]:
 
 ```bash

@@ -22,18 +22,18 @@ Suppose you have a JSON record and need a GraphQL schema describing its fields. 
 {"id":42,"name":"Ada","active":true}
 ```
 
-Obtain an API token [secret used to authorize requests] from the deployment owner. Set `OMNI_API_TOKEN` in your shell, then upload the file:
+The hosted performance measurements used `https://morph-gateway.onrender.com`. The [Render configuration](./render.yaml) names a separate service, `morph-gateway-sg`. Before sending a token, obtain the current HTTPS base URL and supported formats from the deployment owner, along with an API token [secret used to authorize requests]. Set `OMNI_BASE_URL` to that URL without a trailing slash and `OMNI_API_TOKEN` to the token in your shell, then upload the file:
 
 ```bash
 curl --fail-with-body -OJ \
-  https://morph-gateway.onrender.com/morph/json/graphql \
+  "$OMNI_BASE_URL/morph/json/graphql" \
   -H "Authorization: Bearer $OMNI_API_TOKEN" \
   -F "file=@data.json"
 ```
 
 The response saves as `data.graphql`. It contains SDL [text that defines GraphQL types], rather than the original data values. To convert data to another format, replace `graphql` with a [target identifier](./API_DOCUMENTATION.md#formats). Keep the JSON source unchanged for this example. See [conversion requests](./API_DOCUMENTATION.md#1-payload--schema-morphing) for binary files and schema selection.
 
-The command uses Bash line continuation. In PowerShell, use `curl.exe`, put the command on one line, and replace `$OMNI_API_TOKEN` with `$env:OMNI_API_TOKEN`. Let curl set file-upload headers. Confirm that the deployed server supports your chosen format.
+The command uses Bash line continuation. In PowerShell, use `curl.exe`, put the command on one line, and replace `$OMNI_BASE_URL` and `$OMNI_API_TOKEN` with `$env:OMNI_BASE_URL` and `$env:OMNI_API_TOKEN`. Let curl set file-upload headers. Confirm that the deployed server supports your chosen format.
 
 ## Run locally
 
@@ -51,7 +51,7 @@ For Go without Docker, use the version in [go.mod](./go.mod) and run:
 go run ./cmd/server
 ```
 
-Both use `http://localhost:8080` by default. Replace the Render URL in the example with this local URL and omit the authorization header for the supplied local setup. Compose keeps registered schemas in its named volume [storage kept when containers are replaced]. See [configuration](./API_DOCUMENTATION.md#configuration) for production settings.
+Both use `http://localhost:8080` by default. Set `OMNI_BASE_URL` to this local URL and omit the authorization header for the supplied local setup. Compose keeps registered schemas in its named volume [storage kept when containers are replaced]. See [configuration](./API_DOCUMENTATION.md#configuration) for production settings.
 
 ## Documentation
 

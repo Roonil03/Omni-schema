@@ -27,7 +27,7 @@ The lifecycle endpoints accept the methods shown by convention; their handlers d
 
 ## Base URLs
 
-Use `http://localhost:8080` for the default local server. The hosted address is [https://morph-gateway.onrender.com](https://morph-gateway.onrender.com). Hosted requests require a deployment-issued token; confirm its deployed formats before use. [README](./README.md#use-the-render-api) shows a hosted request.
+Use `http://localhost:8080` for the default local server. [https://morph-gateway.onrender.com](https://morph-gateway.onrender.com) is the historical hosted address. Confirm the current base URL, token, and enabled formats with the deployment owner before use. Hosted commands in the [README](./README.md#use-the-render-api) and [examples](./examples/README.md#call-the-hosted-deployment) use `OMNI_BASE_URL` for that confirmed URL.
 
 Commands here use Bash, a running local server, and no token. For a protected server, add `-H "Authorization: Bearer $OMNI_API_TOKEN"`. In PowerShell, use `curl.exe`, join continued commands onto one line, and use `$env:OMNI_API_TOKEN`.
 
@@ -68,9 +68,9 @@ JSON and MessagePack carry supported scalar [single value], object, and array ty
 
 Protobuf and Cap'n Proto require a registered schema for faithful field names and types. Without one, generic mappings cannot recover the original names and types. The Cap'n Proto implementation supports single-segment structs, text, and lists. See [Protobuf](./internal/codec/protobuf.go) and [Cap'n Proto](./internal/codec/capnproto.go).
 
-HTTP GraphQL output is SDL [text that defines GraphQL types]. It is a schema description, not a data round trip. The GraphQL decoder accepts result JSON or supported SDL through [ParseGraphQL](./internal/codec/graphql.go). Subscriptions produce selected result data. The project does not implement a full GraphQL query execution engine.
+HTTP GraphQL output is SDL [text that defines GraphQL types]. It is a schema description, not a data round trip. The GraphQL decoder accepts result JSON or supported SDL through [ParseGraphQL](./internal/codec/graphql.go). Schema-bound subscriptions using the `graphql` target produce selected result data. The project does not implement a full GraphQL query execution engine.
 
-Avro uses OCF [Avro's file container] with the null codec [uncompressed file blocks]. Parquet uses the project's `PAR1` subset with PLAIN pages [values stored without a page encoding transform]. HDF5 uses its signature, superblock v0 [file layout header], and contiguous datasets. Internal round trips do not establish compatibility with all external readers. See [Avro](./internal/codec/avro.go), [Parquet](./internal/codec/parquet.go), [HDF5](./internal/codec/hdf5.go), and [interoperability tests](./internal/codec/interop_test.go).
+Avro uses OCF [Avro's file container] with the null codec [uncompressed file blocks]. Parquet uses a project-specific layout with `PAR1` markers, PLAIN value pages, and a custom metadata table. HDF5 uses the HDF5 signature and superblock v0 [file layout header], followed by the project's dataset directory and contiguous data. Compatibility of these Parquet and HDF5 layouts with external readers is unverified. Internal round trips exercise the project's own readers and writers; the file named [interoperability tests](./internal/codec/interop_test.go) covers only JSON and MessagePack. See [Avro](./internal/codec/avro.go), [Parquet](./internal/codec/parquet.go), and [HDF5](./internal/codec/hdf5.go).
 
 OData supports JSON response objects containing `@odata.context`, `@odata.type`, and `value`, with supported EDM [OData's data type model] annotations. It does not execute `$filter`, `$expand`, or other OData queries. See [OData](./internal/codec/odata.go).
 
@@ -134,13 +134,13 @@ All schema and type selectors are query parameters:
 | Parameter | Use |
 | :--- | :--- |
 | `sourceSchema` | Active schema for source decoding |
-| `sourceType` | Named source type |
+| `sourceType` | Named type in the source schema for decoding |
 | `targetSchema` | Active schema for field mapping and encoding |
-| `targetType` | Named target type |
+| `targetType` | Named type in the target schema for field mapping and encoding |
 | `schema` | Fallback for both schema selectors |
 | `type` | Fallback for both type selectors |
 
-An explicitly named missing schema returns `404`. Missing or ambiguous named types return `400`; select a type when the schema contains several candidates. Unknown input fields can be dropped. An empty encoded result returns `400`. Selected output fields are returned directly without an extra root wrapper. See [type resolution](./internal/uir/schema.go) and [HTTP schema tests](./cmd/server/cbor_variations_test.go).
+For HTTP conversion, `sourceType` and `targetType` select types independently; `type=User` supplies `User` for either selector that is absent. An explicitly named missing schema returns `404`. Explicit type names are checked only when the corresponding source or target schema is present; a name absent from that schema returns `400`. Schema-aware Protobuf and Cap'n Proto decoding reject an ambiguous source schema with `400`. Target projection also resolves the payload type and returns `400` for ambiguity. Select `sourceType` or `targetType` for a schema with several candidates. Unknown input fields can be dropped. An empty encoded result returns `400`. Selected output fields are returned directly without an extra root wrapper. See [type resolution](./internal/uir/schema.go) and [HTTP schema tests](./cmd/server/cbor_variations_test.go).
 
 ### Conversion output
 
@@ -160,9 +160,15 @@ Uploads keep the filename base. Raw requests use `converted.ext`. The conversion
 
 ### Register a schema
 
-`POST /system/schema` takes multipart `file` and optional `name` (default `default`). The filename selects the parser. Supported schema inputs are `.proto`, `.capnp`, `.graphql`, and the supported JSON-shaped `.json` or `.avro` inputs. This endpoint registers schemas; it does not upload arbitrary binary data files. See [parseSchema](./cmd/server/main.go).
+`POST /system/schema` takes multipart `file` and optional `name` (default `default`). The filename selects the parser. Supported schema inputs are `.proto`, `.capnp`, `.graphql`, and example JSON values saved as `.json` or `.avro`. This endpoint registers schemas; it does not upload arbitrary binary data files. See [parseSchema](./cmd/server/main.go).
 
-Save this as `user.proto`:
+For `.json` and `.avro`, the parser derives field names and types from example JSON values. It does not interpret JSON Schema keywords or Avro schema declarations. For example, save this as `user.json` (or `user.avro`) and upload it as the `file` field:
+
+```json
+{"id":42,"name":"Ada","active":true}
+```
+
+For a named Protobuf type, save this as `user.proto`:
 
 ```proto
 syntax = "proto3";
@@ -235,7 +241,7 @@ Success returns a JSON object with `diff` containing `added`, `removed`, and `ch
 
 ### Subscription requests
 
-`GET /graphql/subscriptions` upgrades to WebSocket [connection kept open for live messages]. Use a WebSocket client, not an ordinary curl download. The server uses RFC 6455 frames [individual messages on the connection]. See [connection handling](./internal/network/websocket.go) and the [example client](./examples/websocket-client/main.go).
+`GET /graphql/subscriptions` upgrades to WebSocket [connection kept open for live messages]. Use a WebSocket client, not an ordinary curl download. The server uses RFC 6455 frames [individual messages on the connection]. See [connection handling](./internal/network/websocket.go) and the [working subscription walkthrough](./examples/README.md#subscribe-to-live-events).
 
 Query parameters:
 
@@ -244,10 +250,12 @@ Query parameters:
 | `schema` | Registered schema name; defaults to `default` |
 | `target` | Output format; defaults to `graphql` |
 | `source` | Optional override for the event's source format |
-| `sourceType` / `targetType` | Named types for schema-bound binary data |
+| `sourceType` / `targetType` | Named source decoding type / target projection and encoding type |
 | `batchSize` | Container events per output; defaults to 16 for Avro, Parquet, HDF5 and 1 otherwise |
 
-Use the exact advertised format identifiers here. An explicitly requested missing schema is reported after connection upgrade; clients must handle connection closure as well as HTTP errors. Use `batchSize=1` when each container event needs immediate output. There is no timer-based flush of a partial batch. See [subscription handling](./cmd/server/main.go) and [batching](./internal/stream/broker.go).
+Use the exact advertised format identifiers here. An explicitly requested missing schema is checked after the WebSocket upgrade. The handler then attempts an HTTP error response, so clients cannot rely on receiving an HTTP `404`, a WebSocket error message, or a close frame. Set a client timeout while waiting for acknowledgement and handle connection failures. Use `batchSize=1` when each container event needs immediate output. There is no timer-based flush of a partial batch. See [subscription handling](./cmd/server/main.go) and [batching](./internal/stream/broker.go).
+
+With a bound schema, `sourceType` selects the event decoding type. For every target other than `graphql`, including `json`, `targetType` selects the schema type used for projection before encoding. If it is omitted, the broker tries the event field name as the type name. For `subscription { transactionUpdated { id name } }` with `transactionUpdated: Transaction`, use `target=json&targetType=Transaction`; the fallback `transactionUpdated` does not name the `Transaction` type and delivery can fail. The `graphql` target resolves the return type from the schema's `Subscription` field instead. See [event projection](./internal/stream/broker.go).
 
 Send these JSON text messages in order:
 
@@ -261,13 +269,13 @@ The server replies `{"type":"connection_ack"}`. Then send:
 {"id":"sub_1","type":"subscribe","payload":{"query":"subscription { transactionUpdated { id name } }"}}
 ```
 
-The query must be a subscription. Use `payload.operationName` when selecting among named operations. Supported selections include aliases and fragments; a registered schema lets the server validate selected fields. `start` is accepted as an alias for `subscribe`. Reusing an ID replaces that subscription. See [subscription parsing](./internal/stream/graphql.go).
+The query must be a subscription. Use `payload.operationName` when selecting among named operations. Supported selections include aliases and fragments. With a bound schema, the server validates selected fields, projects the event to the schema, and filters the result to the selection before encoding. Final output still depends on the encoder: schema-bound Avro can include unselected target fields as null, while schema-bound Parquet retains target-schema columns and fills missing booleans with `false`, numbers with `0`, and strings with `""`. Without a bound schema, projection and selection filtering are skipped, so extra event fields may appear. `start` is accepted as an alias for `subscribe`. Reusing an ID replaces that subscription. See [subscription parsing](./internal/stream/graphql.go), [Avro encoding](./internal/codec/avro.go), and [Parquet encoding](./internal/codec/parquet.go).
 
 End a subscription with `{"id":"sub_1","type":"complete"}`; `stop` is also accepted. The socket remains open. Invalid subscriptions produce an `error` message with the subscription ID and `payload.message`.
 
 ### Event output
 
-GraphQL emits text messages with selected data:
+GraphQL emits `next` text messages. In this example, no default schema is registered, so `schemaVersion` is `unknown` and the event happens to contain only `id` and `name`. The selection alone does not exclude extra event fields in this case:
 
 ```json
 {"id":"sub_1","type":"next","payload":{"data":{"transactionUpdated":{"id":42,"name":"Ada"}}},"extensions":{"eventId":"evt-1","cursor":"evt-1","schemaVersion":"unknown"}}
@@ -285,7 +293,7 @@ rest          raw target-format bytes
 
 The header contains `eventId`, `cursor`, `eventType`, `format`, `schema`, and `schemaVersion`. Use [DecodeBinaryEnvelope](./internal/stream/broker.go) as the decoding reference.
 
-Delivery is best effort, at most once [an event may be missed, never replayed]. Full queues drop older events. IDs are deduplicated within the subscription's bounded remembered set. There is no replay or resume; `cursor` is only a label. A subscription binds the active schema version when its connection is established. Deprecation keeps delivery active; a missing bound version closes the subscription. The server pings every 20 seconds. See [broker behavior](./internal/stream/broker.go), [subscription state](./internal/stream/subscription.go), and [connection deadlines](./cmd/server/main.go).
+Delivery is best effort, at most once [an event may be missed, never replayed]. Full queues drop older events. IDs are deduplicated within the subscription's bounded remembered set. There is no replay or resume; `cursor` is only a label. A subscription binds the active schema version when its connection is established. Deprecation keeps delivery active. If the bound version is removed from the registry, the next publication stops delivery for that subscription; an error message or WebSocket closure is not guaranteed. The server pings every 20 seconds. See [broker behavior](./internal/stream/broker.go), [subscription state](./internal/stream/subscription.go), and [connection deadlines](./cmd/server/main.go).
 
 ### Event injection
 
@@ -301,7 +309,7 @@ curl --fail-with-body http://localhost:8080/dev/events \
 
 The JSON envelope accepts `type`, `data`, optional `format` (default `json`), and optional `id`. Missing data becomes `{}`. For binary input, send raw bytes with `?source=cbor&type=transactionUpdated`. `X-Event-Format` is a fallback for `source`. Missing binary event type defaults to `event`.
 
-Success returns `200` with body `{"status":"published"}`; the handler does not explicitly set JSON content type. It confirms publication, not receipt by every subscriber. Decode or encoding errors can drop individual subscriber delivery. Event bodies are limited to 5 MiB; raw publication is not a substitute for validating conversion output.
+Success returns `200` with body `{"status":"published"}`; the handler does not explicitly set JSON content type. It confirms publication, not receipt by every subscriber. Decode or encoding errors can drop individual subscriber delivery. Event bodies are limited to 5 MiB. The raw non-JSON path ignores body-read errors, so an oversized or interrupted upload can still return `200` after publishing only the bytes read. A successful response does not confirm that the complete raw body was read or that subscriber conversion succeeded.
 
 ### Operations & telemetry
 
