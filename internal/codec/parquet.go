@@ -38,25 +38,22 @@ import (
 // Physical types: 0 bool, 1 int32, 2 int64, 3 float, 4 double, 5 byte_array.
 
 const (
-	parquetMagic        = "PAR1"
-	parquetSubsetVer    = uint32(1)
-	parquetPageData     = byte(0)
-	parquetEncPlain     = byte(0)
-	parquetBool         = byte(0)
-	parquetInt32        = byte(1)
-	parquetInt64        = byte(2)
-	parquetFloat        = byte(3)
-	parquetDouble       = byte(4)
-	parquetByteArray    = byte(5)
+	parquetMagic     = "PAR1"
+	parquetSubsetVer = uint32(1)
+	parquetPageData  = byte(0)
+	parquetEncPlain  = byte(0)
+	parquetBool      = byte(0)
+	parquetInt32     = byte(1)
+	parquetInt64     = byte(2)
+	parquetFloat     = byte(3)
+	parquetDouble    = byte(4)
+	parquetByteArray = byte(5)
 )
 
 type parquetCol struct {
-	name   string
-	ptype  byte
+	*columnarField
 	offset uint64
 	length uint64
-	nvals  uint32
-	values []any
 }
 
 func GenerateParquet(n *uir.Node) ([]byte, error) {
@@ -77,26 +74,36 @@ func GenerateParquetWithOptions(n *uir.Node, opts Options) ([]byte, error) {
 	}
 
 	schema := requireType(opts, nil)
-	cols := collectParquetColumns(rows, schema)
+	fields, remaining, err := collectColumnarFields(rows, schema, parquetTypeOf)
+	if err != nil {
+		return nil, err
+	}
+	cols := make([]parquetCol, len(fields))
 
 	var body bytes.Buffer
 	body.WriteString(parquetMagic)
 
-	for i := range cols {
+	for i, field := range fields {
+		cols[i].columnarField = field
 		start := body.Len()
 		var page bytes.Buffer
-		for _, v := range cols[i].values {
-			writePlain(&page, cols[i].ptype, v)
+		for _, node := range field.values {
+			var value any
+			if node != nil {
+				value = node.Value
+			}
+			if err := writePlain(&page, field.kind, value, &remaining); err != nil {
+				return nil, err
+			}
 		}
 		payload := page.Bytes()
 		body.WriteByte(parquetPageData)
 		binary.Write(&body, binary.LittleEndian, uint32(len(payload)))
-		binary.Write(&body, binary.LittleEndian, uint32(len(cols[i].values)))
+		binary.Write(&body, binary.LittleEndian, uint32(len(rows)))
 		body.WriteByte(parquetEncPlain)
 		body.Write(payload)
 		cols[i].offset = uint64(start)
 		cols[i].length = uint64(body.Len() - start)
-		cols[i].nvals = uint32(len(cols[i].values))
 	}
 
 	metaStart := body.Len()
@@ -107,10 +114,10 @@ func GenerateParquetWithOptions(n *uir.Node, opts Options) ([]byte, error) {
 		name := []byte(c.name)
 		binary.Write(&body, binary.LittleEndian, uint16(len(name)))
 		body.Write(name)
-		body.WriteByte(c.ptype)
+		body.WriteByte(c.kind)
 		binary.Write(&body, binary.LittleEndian, c.offset)
 		binary.Write(&body, binary.LittleEndian, c.length)
-		binary.Write(&body, binary.LittleEndian, c.nvals)
+		binary.Write(&body, binary.LittleEndian, uint32(len(rows)))
 	}
 	metaLen := uint32(body.Len() - metaStart)
 	binary.Write(&body, binary.LittleEndian, metaLen)
@@ -227,42 +234,13 @@ func parquetRows(n *uir.Node) []*uir.Node {
 	}
 	if n.Type == uir.TypeMap {
 		if n.Key == "Root" || n.Key == "root" || n.Key == "graphql_root" || n.Key == "proto_root" {
-			if len(n.Children) == 1 && n.Children[0].Type == uir.TypeMap {
+			if len(n.Children) == 1 && n.Children[0] != nil && n.Children[0].Type == uir.TypeMap {
 				return []*uir.Node{n.Children[0]}
 			}
 		}
 		return []*uir.Node{n}
 	}
 	return []*uir.Node{n}
-}
-
-func collectParquetColumns(rows []*uir.Node, schema *uir.Node) []parquetCol {
-	order := []string{}
-	seen := map[string]byte{}
-	if schema != nil {
-		for _, f := range schema.Children {
-			order = append(order, f.Key)
-			seen[f.Key] = parquetTypeOf(f)
-		}
-	}
-	for _, row := range rows {
-		for _, c := range row.Children {
-			if _, ok := seen[c.Key]; !ok {
-				order = append(order, c.Key)
-				seen[c.Key] = parquetTypeOf(c)
-			}
-		}
-	}
-	cols := make([]parquetCol, len(order))
-	for i, name := range order {
-		cols[i] = parquetCol{name: name, ptype: seen[name], values: make([]any, len(rows))}
-		for r, row := range rows {
-			if ch := row.ChildByKey(name); ch != nil {
-				cols[i].values[r] = ch.Value
-			}
-		}
-	}
-	return cols
 }
 
 func parquetTypeOf(n *uir.Node) byte {
@@ -282,7 +260,7 @@ func parquetTypeOf(n *uir.Node) byte {
 	}
 }
 
-func writePlain(buf *bytes.Buffer, ptype byte, v any) {
+func writePlain(buf *bytes.Buffer, ptype byte, v any, remaining *int) error {
 	switch ptype {
 	case parquetBool:
 		b := byte(0)
@@ -322,20 +300,29 @@ func writePlain(buf *bytes.Buffer, ptype byte, v any) {
 		}
 		binary.Write(buf, binary.LittleEndian, math.Float64bits(f))
 	default:
-		var s []byte
+		var s string
 		switch n := v.(type) {
 		case string:
-			s = []byte(n)
-		case []byte:
 			s = n
+		case []byte:
+			if err := reserveColumnarBytes(remaining, len(n)); err != nil {
+				return err
+			}
+			binary.Write(buf, binary.LittleEndian, uint32(len(n)))
+			buf.Write(n)
+			return nil
 		default:
 			if v != nil {
-				s = []byte(fmt.Sprint(v))
+				s = fmt.Sprint(v)
 			}
 		}
+		if err := reserveColumnarBytes(remaining, len(s)); err != nil {
+			return err
+		}
 		binary.Write(buf, binary.LittleEndian, uint32(len(s)))
-		buf.Write(s)
+		buf.WriteString(s)
 	}
+	return nil
 }
 
 func readPlain(payload []byte, ptype byte, n int) ([]any, error) {
