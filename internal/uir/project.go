@@ -7,6 +7,7 @@ import (
 	"math"
 	"strconv"
 	"strings"
+	"unicode"
 )
 
 type UnknownFieldPolicy int
@@ -126,12 +127,15 @@ func projectNode(data *Node, schema *Node, typeName string, opt ProjectOptions) 
 		return applyMissing(schema, typeName, opt)
 	}
 
-	dataIndex := indexDataChildren(data)
+	dataIndex := indexDataChildren(data, opt.NameMatch)
 	matchedData := make(map[string]bool)
 
 	for _, schemaField := range schema.Children {
-		dataChild, found := lookupDataField(dataIndex, schemaField, opt.NameMatch)
-		if !found {
+		dataChild, err := dataIndex.lookup(schemaField)
+		if err != nil {
+			return nil, err
+		}
+		if dataChild == nil {
 			child, err := applyMissing(schemaField, schemaField.Key, opt)
 			if err != nil {
 				return nil, err
@@ -278,44 +282,85 @@ func resolveNamed(name string, root *Node) *Node {
 	return root.FindNamedType(name)
 }
 
-func indexDataChildren(data *Node) map[string]*Node {
-	idx := make(map[string]*Node)
-	if data == nil {
+type dataFieldIndex struct {
+	exact      map[string]*Node
+	normalized map[string]*Node
+	folded     map[string]*Node
+}
+
+func indexDataChildren(data *Node, policy NameMatchPolicy) dataFieldIndex {
+	idx := dataFieldIndex{exact: make(map[string]*Node, len(data.Children))}
+	for _, dc := range data.Children {
+		idx.exact[dc.Key] = dc
+	}
+	if policy == NameMatchExact {
 		return idx
 	}
-	for _, dc := range data.Children {
-		idx[dc.Key] = dc
+	idx.normalized = make(map[string]*Node, len(idx.exact))
+	if policy == NameMatchFold {
+		idx.folded = make(map[string]*Node, len(idx.exact))
+	}
+	for key, node := range idx.exact {
+		addFallbackField(idx.normalized, normalizeName(key), node)
+		if idx.folded != nil {
+			addFallbackField(idx.folded, foldName(key), node)
+		}
 	}
 	return idx
 }
 
-func lookupDataField(idx map[string]*Node, schemaField *Node, policy NameMatchPolicy) (*Node, bool) {
-	if n, ok := idx[schemaField.Key]; ok {
-		return n, true
+func addFallbackField(index map[string]*Node, key string, node *Node) {
+	if _, exists := index[key]; exists {
+		// A present nil entry marks an ambiguous fallback match.
+		index[key] = nil
+		return
+	}
+	index[key] = node
+}
+
+func (idx dataFieldIndex) lookup(schemaField *Node) (*Node, error) {
+	if n := idx.exact[schemaField.Key]; n != nil {
+		return n, nil
 	}
 	if protoNum := schemaField.Annotation("proto_number"); protoNum != "" {
-		if n, ok := idx[protoNum]; ok {
-			return n, true
+		if n := idx.exact[protoNum]; n != nil {
+			return n, nil
 		}
 	}
 	if alias := schemaField.Annotation("alias"); alias != "" {
-		if n, ok := idx[alias]; ok {
-			return n, true
+		if n := idx.exact[alias]; n != nil {
+			return n, nil
 		}
 	}
-	if policy == NameMatchExact {
-		return nil, false
+	if idx.normalized == nil {
+		return nil, nil
 	}
-	want := normalizeName(schemaField.Key)
-	for k, n := range idx {
-		if normalizeName(k) == want {
-			return n, true
-		}
-		if policy == NameMatchFold && strings.EqualFold(k, schemaField.Key) {
-			return n, true
-		}
+	normalized, matched := idx.normalized[normalizeName(schemaField.Key)]
+	var folded *Node
+	var foldMatched bool
+	if idx.folded != nil {
+		folded, foldMatched = idx.folded[foldName(schemaField.Key)]
 	}
-	return nil, false
+	if (matched && normalized == nil) || (foldMatched && folded == nil) ||
+		(normalized != nil && folded != nil && normalized != folded) {
+		return nil, fmt.Errorf("field %q: ambiguous data field match", schemaField.Key)
+	}
+	if normalized != nil {
+		return normalized, nil
+	}
+	return folded, nil
+}
+
+func foldName(s string) string {
+	// Use one representative for each simple-fold cycle, matching EqualFold's
+	// Unicode equivalence (including cycles such as K, k, and the Kelvin sign).
+	return strings.Map(func(r rune) rune {
+		first := r
+		for next := unicode.SimpleFold(r); next != r; next = unicode.SimpleFold(next) {
+			first = min(first, next)
+		}
+		return first
+	}, s)
 }
 
 func normalizeName(s string) string {
