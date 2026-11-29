@@ -52,15 +52,17 @@ func ParseCapnProtoWithOptions(data []byte, opts Options) (*uir.Node, error) {
 	if len(data) < 16 {
 		return nil, fmt.Errorf("capnproto message too short")
 	}
+	if binary.LittleEndian.Uint32(data[:4]) != 0 {
+		return nil, fmt.Errorf("capnproto only single-segment messages are supported")
+	}
 	segWords := binary.LittleEndian.Uint32(data[4:8])
-	headerBytes := 8
-	need := headerBytes + int(segWords)*8
-	if len(data) < need {
+	const headerBytes = 8
+	if segWords == 0 || uint64(segWords) > uint64((len(data)-headerBytes)/8) {
 		return nil, fmt.Errorf("capnproto truncated segment")
 	}
-	segment := data[headerBytes:]
+	segment := data[headerBytes : headerBytes+int(segWords)*8]
 	schema := requireType(opts, nil)
-	return decodeCapnpStruct(segment, 0, schema)
+	return decodeCapnpStruct(segment, 0, schema, 0, newBinaryDecodeBudget())
 }
 
 func encodeCapnpStruct(n, schema *uir.Node) ([]byte, error) {
@@ -223,8 +225,8 @@ func pad8(b []byte) []byte {
 	return b
 }
 
-func decodeCapnpStruct(segment []byte, ptrOff int, schema *uir.Node) (*uir.Node, error) {
-	if ptrOff+8 > len(segment) {
+func decodeCapnpStruct(segment []byte, ptrOff int, schema *uir.Node, depth int, budget *binaryDecodeBudget) (*uir.Node, error) {
+	if ptrOff < 0 || ptrOff > len(segment)-8 {
 		return nil, fmt.Errorf("capnproto struct pointer out of range")
 	}
 	rootPtr := segment[ptrOff : ptrOff+8]
@@ -233,7 +235,20 @@ func decodeCapnpStruct(segment []byte, ptrOff int, schema *uir.Node) (*uir.Node,
 	}
 	dataWords := int(binary.LittleEndian.Uint16(rootPtr[4:6]))
 	ptrWords := int(binary.LittleEndian.Uint16(rootPtr[6:8]))
-	dataOff := ptrOff + 8
+	// The offset occupies a signed 30-bit field measured from the next word.
+	dataStart := int64(ptrOff) + 8 + int64(int32(binary.LittleEndian.Uint32(rootPtr))>>2)*8
+	if dataStart < 0 || dataStart > int64(len(segment)) || int64(dataWords+ptrWords) > (int64(len(segment))-dataStart)/8 {
+		return nil, fmt.Errorf("capnproto struct exceeds segment bounds")
+	}
+	dataOff := int(dataStart)
+	if err := budget.visit(depth, 1+dataWords+ptrWords); err != nil {
+		return nil, err
+	}
+	if schema != nil {
+		if err := budget.visit(depth, len(schema.Children)); err != nil {
+			return nil, err
+		}
+	}
 	ptrSec := dataOff + dataWords*8
 	root := uir.NewNode(uir.TypeMap, "Root", nil)
 	if schema != nil && schema.Key != "" && schema.Key != "proto_root" {
@@ -242,9 +257,6 @@ func decodeCapnpStruct(segment []byte, ptrOff int, schema *uir.Node) (*uir.Node,
 
 	dataFields, ptrFields := splitCapnpFields(schema, dataWords, ptrWords)
 	for i, f := range dataFields {
-		if dataOff+i*8+8 > len(segment) {
-			break
-		}
 		word := binary.LittleEndian.Uint64(segment[dataOff+i*8 : dataOff+i*8+8])
 		name := fmt.Sprintf("field%d", i)
 		t := uir.TypeInt64
@@ -256,26 +268,17 @@ func decodeCapnpStruct(segment []byte, ptrOff int, schema *uir.Node) (*uir.Node,
 	}
 	for i, f := range ptrFields {
 		off := ptrSec + i*8
-		if off+8 > len(segment) {
-			break
-		}
 		ptr := binary.LittleEndian.Uint64(segment[off : off+8])
 		name := fmt.Sprintf("ptr%d", i)
 		if f != nil {
 			name = f.Key
 		}
-		child, err := decodeCapnpPointer(segment, off, ptr, name, f)
+		child, err := decodeCapnpPointer(segment, off, ptr, name, f, depth, budget)
 		if err != nil {
 			return nil, err
 		}
 		if child != nil {
 			root.AddChild(child)
-		}
-	}
-	if schema == nil && len(dataFields) == 0 {
-		for i := 0; i < dataWords; i++ {
-			val := binary.LittleEndian.Uint64(segment[dataOff+i*8 : dataOff+i*8+8])
-			root.AddChild(uir.NewNode(uir.TypeInt64, fmt.Sprintf("field%d", i), int64(val)))
 		}
 	}
 	return root, nil
@@ -293,8 +296,10 @@ func splitCapnpFields(schema *uir.Node, dataWords, ptrWords int) (data, ptrs []*
 	}
 	for _, f := range schema.Children {
 		if capnpIsPointer(f) {
-			ptrs = append(ptrs, f)
-		} else {
+			if len(ptrs) < ptrWords {
+				ptrs = append(ptrs, f)
+			}
+		} else if len(data) < dataWords {
 			data = append(data, f)
 		}
 	}
@@ -323,22 +328,19 @@ func decodeCapnpData(name string, t uir.UIRType, word uint64, schema *uir.Node) 
 	}
 }
 
-func decodeCapnpPointer(segment []byte, ptrPos int, ptr uint64, name string, schema *uir.Node) (*uir.Node, error) {
+func decodeCapnpPointer(segment []byte, ptrPos int, ptr uint64, name string, schema *uir.Node, depth int, budget *binaryDecodeBudget) (*uir.Node, error) {
 	kind := ptr & 3
-	offset := int64(int32(ptr>>2) & 0x3FFFFFFF)
-	target := ptrPos + 8 + int(offset)*8
 	if kind == 1 {
-		elemSize := (ptr >> 32) & 7
-		count := ptr >> 35
-		_ = elemSize
-		if target < 0 || target > len(segment) {
-			return uir.NewNode(uir.TypeString, name, ""), nil
+		offset := int64(int32(uint32(ptr)) >> 2)
+		target := int64(ptrPos) + 8 + offset*8
+		count := int64(ptr >> 35)
+		if target < 0 || target > int64(len(segment)) || count > int64(len(segment))-target {
+			return nil, fmt.Errorf("capnproto list exceeds segment bounds")
 		}
-		end := target + int(count)
-		if end > len(segment) {
-			end = len(segment)
+		if err := budget.copyBytes(int(count)); err != nil {
+			return nil, err
 		}
-		raw := segment[target:end]
+		raw := segment[target : target+count]
 		if schema != nil && schema.Type == uir.TypeBytes {
 			return uir.NewNode(uir.TypeBytes, name, append([]byte(nil), raw...)), nil
 		}
@@ -348,7 +350,7 @@ func decodeCapnpPointer(segment []byte, ptrPos int, ptr uint64, name string, sch
 		return uir.NewNode(uir.TypeString, name, string(raw)), nil
 	}
 	if kind == 0 {
-		nested, err := decodeCapnpStruct(segment, ptrPos, schema)
+		nested, err := decodeCapnpStruct(segment, ptrPos, schema, depth+1, budget)
 		if err != nil {
 			return nil, err
 		}

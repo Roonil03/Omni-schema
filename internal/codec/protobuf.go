@@ -280,13 +280,19 @@ func ParseProtobufWithOptions(data []byte, opts Options) (*uir.Node, error) {
 	if schema != nil && schema.Key != "" && schema.Key != "proto_root" && schema.Key != "graphql_root" {
 		root.Key = schema.Key
 	}
-	err := parseProtobufMessage(data, root, schema)
+	err := parseProtobufMessage(data, root, schema, 0, newBinaryDecodeBudget())
 	return root, err
 }
 
-func parseProtobufMessage(data []byte, parent *uir.Node, schema *uir.Node) error {
+func parseProtobufMessage(data []byte, parent *uir.Node, schema *uir.Node, depth int, budget *binaryDecodeBudget) error {
+	if err := budget.visit(depth, 1); err != nil {
+		return err
+	}
 	fieldsByTag := map[uint64]*uir.Node{}
 	if schema != nil {
+		if err := budget.visit(depth, len(schema.Children)); err != nil {
+			return err
+		}
 		for i, f := range schema.Children {
 			if n := protoTag(f, uint64(i+1)); n != 0 {
 				fieldsByTag[n] = f
@@ -295,6 +301,9 @@ func parseProtobufMessage(data []byte, parent *uir.Node, schema *uir.Node) error
 	}
 
 	for len(data) > 0 {
+		if err := budget.visit(depth, 1); err != nil {
+			return err
+		}
 		tagAndWire, n, err := decodeVarint(data)
 		if err != nil {
 			return err
@@ -315,6 +324,11 @@ func parseProtobufMessage(data []byte, parent *uir.Node, schema *uir.Node) error
 				return err
 			}
 			data = data[n:]
+			if fieldSchema != nil && fieldSchema.Annotation("proto_type") == "enum" {
+				if err := budget.visit(depth, len(fieldSchema.Children)); err != nil {
+					return err
+				}
+			}
 			parent.AddChild(decodeVarintField(key, val, fieldSchema))
 		case 1:
 			if len(data) < 8 {
@@ -329,12 +343,12 @@ func parseProtobufMessage(data []byte, parent *uir.Node, schema *uir.Node) error
 				return err
 			}
 			data = data[n:]
-			if len(data) < int(l) {
+			if l > uint64(len(data)) {
 				return fmt.Errorf("unexpected EOF reading length-delimited wire type")
 			}
 			chunk := data[:l]
 			data = data[l:]
-			child, err := decodeLenField(key, chunk, fieldSchema)
+			child, err := decodeLenField(key, chunk, fieldSchema, depth, budget)
 			if err != nil {
 				return err
 			}
@@ -477,7 +491,7 @@ func decodeFixed32Field(key string, bits uint32, schema *uir.Node) *uir.Node {
 	}
 }
 
-func decodeLenField(key string, chunk []byte, schema *uir.Node) (*uir.Node, error) {
+func decodeLenField(key string, chunk []byte, schema *uir.Node, depth int, budget *binaryDecodeBudget) (*uir.Node, error) {
 	protoType := ""
 	if schema != nil {
 		protoType = schema.Annotation("proto_type")
@@ -485,10 +499,16 @@ func decodeLenField(key string, chunk []byte, schema *uir.Node) (*uir.Node, erro
 	}
 	switch protoType {
 	case "string":
+		if err := budget.copyBytes(len(chunk)); err != nil {
+			return nil, err
+		}
 		n := uir.NewNode(uir.TypeString, key, string(chunk))
 		n.SetAnnotation("proto_type", "string")
 		return n, nil
 	case "bytes":
+		if err := budget.copyBytes(len(chunk)); err != nil {
+			return nil, err
+		}
 		cp := append([]byte(nil), chunk...)
 		n := uir.NewNode(uir.TypeBytes, key, cp)
 		n.SetAnnotation("proto_type", "bytes")
@@ -496,7 +516,7 @@ func decodeLenField(key string, chunk []byte, schema *uir.Node) (*uir.Node, erro
 	}
 	if schema != nil && (schema.Type == uir.TypeMap || schema.Type == uir.TypeDefinition) {
 		msg := uir.NewNode(uir.TypeMap, key, nil)
-		if err := parseProtobufMessage(chunk, msg, schema); err != nil {
+		if err := parseProtobufMessage(chunk, msg, schema, depth+1, budget); err != nil {
 			return nil, err
 		}
 		return msg, nil
@@ -505,9 +525,15 @@ func decodeLenField(key string, chunk []byte, schema *uir.Node) (*uir.Node, erro
 		// packed repeated scalars are not distinguished without packed=true
 	}
 	msgNode := uir.NewNode(uir.TypeMap, key, nil)
-	err := parseProtobufMessage(chunk, msgNode, nil)
+	err := parseProtobufMessage(chunk, msgNode, nil, depth+1, budget)
+	if err == errBinaryDecodeLimit {
+		return nil, err
+	}
 	if err == nil && len(msgNode.Children) > 0 {
 		return msgNode, nil
+	}
+	if err := budget.copyBytes(len(chunk)); err != nil {
+		return nil, err
 	}
 	if utf8.Valid(chunk) {
 		return uir.NewNode(uir.TypeString, key, string(chunk)), nil
@@ -519,10 +545,10 @@ func decodeVarint(data []byte) (uint64, int, error) {
 	var v uint64
 	var shift uint
 	for i, b := range data {
+		if i == 9 && b > 1 {
+			return 0, 0, fmt.Errorf("varint overflow")
+		}
 		if b < 0x80 {
-			if i > 9 || i == 9 && b > 1 {
-				return 0, 0, fmt.Errorf("varint overflow")
-			}
 			return v | uint64(b)<<shift, i + 1, nil
 		}
 		v |= uint64(b&0x7f) << shift

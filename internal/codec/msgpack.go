@@ -154,16 +154,19 @@ func GenerateMessagePack(n *uir.Node) ([]byte, error) {
 
 // ParseMessagePack decodes a msgpack byte stream into a UIR Node graph.
 func ParseMessagePack(data []byte) (*uir.Node, error) {
-	node, rest, err := parseMessagePackValue("", data)
+	node, rest, err := parseMessagePackValue("", data, 0, newBinaryDecodeBudget())
 	if err == nil && len(rest) != 0 {
 		return nil, fmt.Errorf("msgpack: trailing bytes")
 	}
 	return node, err
 }
 
-func parseMessagePackValue(key string, data []byte) (*uir.Node, []byte, error) {
+func parseMessagePackValue(key string, data []byte, depth int, budget *binaryDecodeBudget) (*uir.Node, []byte, error) {
 	if len(data) == 0 {
 		return nil, data, fmt.Errorf("unexpected end of msgpack data")
+	}
+	if err := budget.visit(depth, 1); err != nil {
+		return nil, data, err
 	}
 	b := data[0]
 	data = data[1:]
@@ -203,13 +206,13 @@ func parseMessagePackValue(key string, data []byte) (*uir.Node, []byte, error) {
 	// FixArray
 	if b >= 0x90 && b <= 0x9f {
 		l := int(b & 0x0f)
-		return parseMessagePackArray(key, l, data)
+		return parseMessagePackArray(key, l, data, depth, budget)
 	}
 
 	// FixMap
 	if b >= 0x80 && b <= 0x8f {
 		l := int(b & 0x0f)
-		return parseMessagePackMap(key, l, data)
+		return parseMessagePackMap(key, l, data, depth, budget)
 	}
 
 	switch b {
@@ -302,7 +305,7 @@ func parseMessagePackValue(key string, data []byte) (*uir.Node, []byte, error) {
 		}
 		l := int(binary.BigEndian.Uint32(data))
 		data = data[4:]
-		if len(data) < l {
+		if l < 0 || len(data) < l {
 			return nil, data, fmt.Errorf("unexpected EOF")
 		}
 		return uir.NewNode(uir.TypeBytes, key, data[:l]), data[l:], nil
@@ -334,7 +337,7 @@ func parseMessagePackValue(key string, data []byte) (*uir.Node, []byte, error) {
 		}
 		l := int(binary.BigEndian.Uint32(data))
 		data = data[4:]
-		if len(data) < l {
+		if l < 0 || len(data) < l {
 			return nil, data, fmt.Errorf("unexpected EOF")
 		}
 		return uir.NewNode(uir.TypeString, key, string(data[:l])), data[l:], nil
@@ -345,13 +348,13 @@ func parseMessagePackValue(key string, data []byte) (*uir.Node, []byte, error) {
 			return nil, data, fmt.Errorf("unexpected EOF")
 		}
 		l := int(binary.BigEndian.Uint16(data))
-		return parseMessagePackArray(key, l, data[2:])
+		return parseMessagePackArray(key, l, data[2:], depth, budget)
 	case 0xdd: // array 32
 		if len(data) < 4 {
 			return nil, data, fmt.Errorf("unexpected EOF")
 		}
 		l := int(binary.BigEndian.Uint32(data))
-		return parseMessagePackArray(key, l, data[4:])
+		return parseMessagePackArray(key, l, data[4:], depth, budget)
 
 	// Maps
 	case 0xde: // map 16
@@ -359,23 +362,29 @@ func parseMessagePackValue(key string, data []byte) (*uir.Node, []byte, error) {
 			return nil, data, fmt.Errorf("unexpected EOF")
 		}
 		l := int(binary.BigEndian.Uint16(data))
-		return parseMessagePackMap(key, l, data[2:])
+		return parseMessagePackMap(key, l, data[2:], depth, budget)
 	case 0xdf: // map 32
 		if len(data) < 4 {
 			return nil, data, fmt.Errorf("unexpected EOF")
 		}
 		l := int(binary.BigEndian.Uint32(data))
-		return parseMessagePackMap(key, l, data[4:])
+		return parseMessagePackMap(key, l, data[4:], depth, budget)
 
 	default:
 		return nil, data, fmt.Errorf("unsupported msgpack byte: 0x%x", b)
 	}
 }
 
-func parseMessagePackArray(key string, length int, data []byte) (*uir.Node, []byte, error) {
+func parseMessagePackArray(key string, length int, data []byte, depth int, budget *binaryDecodeBudget) (*uir.Node, []byte, error) {
+	if length < 0 || length > len(data) {
+		return nil, data, fmt.Errorf("invalid msgpack array length")
+	}
+	if length > budget.nodes {
+		return nil, data, errBinaryDecodeLimit
+	}
 	node := uir.NewNode(uir.TypeArray, key, nil)
 	for i := 0; i < length; i++ {
-		child, rem, err := parseMessagePackValue("", data)
+		child, rem, err := parseMessagePackValue("", data, depth+1, budget)
 		if err != nil {
 			return nil, rem, err
 		}
@@ -387,11 +396,17 @@ func parseMessagePackArray(key string, length int, data []byte) (*uir.Node, []by
 	return node, data, nil
 }
 
-func parseMessagePackMap(key string, length int, data []byte) (*uir.Node, []byte, error) {
+func parseMessagePackMap(key string, length int, data []byte, depth int, budget *binaryDecodeBudget) (*uir.Node, []byte, error) {
+	if length < 0 || length > len(data)/2 {
+		return nil, data, fmt.Errorf("invalid msgpack map length")
+	}
+	if length > budget.nodes/2 {
+		return nil, data, errBinaryDecodeLimit
+	}
 	node := uir.NewNode(uir.TypeMap, key, nil)
 	for i := 0; i < length; i++ {
 		// Read key
-		kNode, rem, err := parseMessagePackValue("", data)
+		kNode, rem, err := parseMessagePackValue("", data, depth+1, budget)
 		if err != nil {
 			return nil, rem, err
 		}
@@ -406,7 +421,7 @@ func parseMessagePackMap(key string, length int, data []byte) (*uir.Node, []byte
 		}
 
 		// Read value
-		child, rem, err := parseMessagePackValue(kStr, data)
+		child, rem, err := parseMessagePackValue(kStr, data, depth+1, budget)
 		if err != nil {
 			return nil, rem, err
 		}
