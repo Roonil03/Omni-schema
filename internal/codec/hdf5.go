@@ -36,34 +36,9 @@ func GenerateHDF5(n *uir.Node) ([]byte, error) {
 
 func GenerateHDF5WithOptions(n *uir.Node, _ Options) ([]byte, error) {
 	rows := parquetRows(n)
-	type ds struct {
-		name  string
-		dtype byte
-		vals  []any
-	}
-	var datasets []ds
-	if len(rows) == 0 {
-		datasets = nil
-	} else {
-		order := []string{}
-		seen := map[string]byte{}
-		for _, row := range rows {
-			for _, c := range row.Children {
-				if _, ok := seen[c.Key]; !ok {
-					order = append(order, c.Key)
-					seen[c.Key] = hdf5TypeOf(c)
-				}
-			}
-		}
-		for _, name := range order {
-			d := ds{name: name, dtype: seen[name], vals: make([]any, len(rows))}
-			for i, row := range rows {
-				if ch := row.ChildByKey(name); ch != nil {
-					d.vals[i] = ch.Value
-				}
-			}
-			datasets = append(datasets, d)
-		}
+	datasets, remaining, err := collectColumnarFields(rows, nil, hdf5TypeOf)
+	if err != nil {
+		return nil, err
 	}
 
 	var dir bytes.Buffer
@@ -71,15 +46,21 @@ func GenerateHDF5WithOptions(n *uir.Node, _ Options) ([]byte, error) {
 	payloads := make([][]byte, len(datasets))
 	for i, d := range datasets {
 		var p bytes.Buffer
-		for _, v := range d.vals {
-			writeHDF5Value(&p, d.dtype, v)
+		for _, node := range d.values {
+			var value any
+			if node != nil {
+				value = node.Value
+			}
+			if err := writeHDF5Value(&p, d.kind, value, &remaining); err != nil {
+				return nil, err
+			}
 		}
 		payloads[i] = p.Bytes()
 		nb := []byte(d.name)
 		binary.Write(&dir, binary.LittleEndian, uint16(len(nb)))
 		dir.Write(nb)
-		dir.WriteByte(d.dtype)
-		binary.Write(&dir, binary.LittleEndian, uint64(len(d.vals)))
+		dir.WriteByte(d.kind)
+		binary.Write(&dir, binary.LittleEndian, uint64(len(rows)))
 		binary.Write(&dir, binary.LittleEndian, uint64(0)) // placeholder offset
 	}
 
@@ -220,7 +201,7 @@ func hdf5TypeOf(n *uir.Node) byte {
 	}
 }
 
-func writeHDF5Value(buf *bytes.Buffer, dtype byte, v any) {
+func writeHDF5Value(buf *bytes.Buffer, dtype byte, v any, remaining *int) error {
 	switch dtype {
 	case 0:
 		var x int32
@@ -263,6 +244,9 @@ func writeHDF5Value(buf *bytes.Buffer, dtype byte, v any) {
 		binary.Write(buf, binary.LittleEndian, math.Float64bits(f))
 	case 4:
 		b, _ := v.([]byte)
+		if err := reserveColumnarBytes(remaining, len(b)); err != nil {
+			return err
+		}
 		binary.Write(buf, binary.LittleEndian, uint32(len(b)))
 		buf.Write(b)
 	default:
@@ -274,10 +258,13 @@ func writeHDF5Value(buf *bytes.Buffer, dtype byte, v any) {
 				s = fmt.Sprint(v)
 			}
 		}
-		b := []byte(s)
-		binary.Write(buf, binary.LittleEndian, uint32(len(b)))
-		buf.Write(b)
+		if err := reserveColumnarBytes(remaining, len(s)); err != nil {
+			return err
+		}
+		binary.Write(buf, binary.LittleEndian, uint32(len(s)))
+		buf.WriteString(s)
 	}
+	return nil
 }
 
 func readHDF5Values(payload []byte, dtype byte, n int) ([]any, error) {
