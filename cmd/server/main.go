@@ -247,6 +247,8 @@ func metricsHandler(w http.ResponseWriter, r *http.Request) {
 	json.NewEncoder(w).Encode(telemetry.GetMetricsSnapshot())
 }
 
+const maxSchemaUploadBytes = 10 << 20
+
 func schemaHandler(w http.ResponseWriter, r *http.Request) {
 	if r.Method == http.MethodGet {
 		name := tenantKey(r, r.URL.Query().Get("name"))
@@ -264,17 +266,36 @@ func schemaHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	defer func() {
+		if r.MultipartForm != nil {
+			r.MultipartForm.RemoveAll()
+		}
+	}()
+	if r.ContentLength > maxSchemaUploadBytes {
+		http.Error(w, "Schema upload too large", http.StatusRequestEntityTooLarge)
+		return
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, maxSchemaUploadBytes)
+	parseErr := r.ParseMultipartForm(maxSchemaUploadBytes)
+	// Multipart parsing can stop at the final boundary before EOF. Drain through
+	// the same limit so chunked uploads also account for any MIME epilogue.
+	_, readErr := io.Copy(io.Discard, r.Body)
+	var sizeErr *http.MaxBytesError
+	if errors.As(parseErr, &sizeErr) || errors.As(readErr, &sizeErr) {
+		http.Error(w, "Schema upload too large", http.StatusRequestEntityTooLarge)
+		return
+	}
+	if parseErr != nil || readErr != nil {
+		http.Error(w, "Error parsing form", http.StatusBadRequest)
+		return
+	}
+
 	schemaName := r.FormValue("name")
 	if schemaName == "" {
 		schemaName = "default"
 	}
 	schemaName = tenantKey(r, schemaName)
 
-	r.Body = http.MaxBytesReader(w, r.Body, 10<<20)
-	if err := r.ParseMultipartForm(10 << 20); err != nil {
-		http.Error(w, "Error parsing form", http.StatusBadRequest)
-		return
-	}
 	file, header, err := r.FormFile("file")
 	if err != nil {
 		http.Error(w, "Missing file", http.StatusBadRequest)
