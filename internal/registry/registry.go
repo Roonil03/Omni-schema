@@ -5,8 +5,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
-	"io"
-	"os"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -17,7 +16,7 @@ import (
 	"omni-schema/internal/uir"
 )
 
-const StorageFormatVersion = 2
+const StorageFormatVersion = 3
 
 type SchemaMetadata struct {
 	Tenant     string    `json:"tenant,omitempty"`
@@ -31,33 +30,48 @@ type SchemaMetadata struct {
 	Active     bool      `json:"active,omitempty"`
 }
 
-type persistedRegistry struct {
-	FormatVersion int               `json:"format_version"`
-	Active        map[string]string `json:"active"`
-	Schemas       []*SchemaMetadata `json:"schemas"`
+type registryState struct {
+	schemas map[string][]*SchemaMetadata
+	active  map[string]string
+}
+
+func emptyState() registryState {
+	return registryState{schemas: make(map[string][]*SchemaMetadata), active: make(map[string]string)}
+}
+
+func (s registryState) clone() registryState {
+	out := emptyState()
+	for name, versions := range s.schemas {
+		for _, meta := range versions {
+			copy := *meta // root/raw bytes are immutable inside the registry
+			out.schemas[name] = append(out.schemas[name], &copy)
+		}
+	}
+	for name, version := range s.active {
+		out.active[name] = version
+	}
+	return out
 }
 
 type Registry struct {
-	mu          sync.RWMutex
-	schemas     map[string][]*SchemaMetadata
-	active      map[string]string
+	mu sync.RWMutex
+	registryState
+	// StoragePath must be configured before concurrent use of the registry.
 	StoragePath string
 	loaded      bool
+	loadFailed  bool
 }
 
 var Default = NewRegistry()
 
 func NewRegistry() *Registry {
-	return &Registry{
-		schemas: make(map[string][]*SchemaMetadata),
-		active:  make(map[string]string),
-	}
+	return &Registry{registryState: emptyState()}
 }
 
 func (r *Registry) Ready() bool {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
-	return r.loaded || r.StoragePath == ""
+	return !r.loadFailed && (r.loaded || r.StoragePath == "")
 }
 
 func Namespaced(tenant, name string) string {
@@ -68,158 +82,273 @@ func Namespaced(tenant, name string) string {
 }
 
 func (r *Registry) Register(name, format string, rawContent []byte, root *uir.Node) (*SchemaMetadata, error) {
+	return r.RegisterWithPolicy(name, format, rawContent, root, PolicyNone)
+}
+
+func (r *Registry) RegisterWithPolicy(name, format string, rawContent []byte, root *uir.Node, policy CompatibilityPolicy) (*SchemaMetadata, error) {
 	if name == "" {
 		return nil, fmt.Errorf("schema name cannot be empty")
 	}
-	canonicalBytes, err := json.Marshal(root)
-	if err != nil {
-		return nil, fmt.Errorf("failed to marshal UIR for semantic hash: %w", err)
+	if root == nil {
+		return nil, fmt.Errorf("schema root cannot be nil")
 	}
-	hash := sha256.Sum256(canonicalBytes)
-	versionHash := hex.EncodeToString(hash[:])
+	policy, err := ParseCompatibilityPolicy(string(policy))
+	if err != nil {
+		return nil, err
+	}
+	format = codec.NormalizeFormat(format)
+	versionHash, err := semanticHash(format, root)
+	if err != nil {
+		return nil, err
+	}
+	meta := &SchemaMetadata{
+		Name: name, Version: versionHash, Format: format,
+		RawContent: append([]byte(nil), rawContent...), Root: cloneNode(root),
+		Timestamp: time.Now(), Active: true, Tenant: tenantForName(name),
+	}
 
 	r.mu.Lock()
 	defer r.mu.Unlock()
-
-	if activeHash, ok := r.active[name]; ok && activeHash == versionHash {
-		versions := r.schemas[name]
-		for _, v := range versions {
-			if v.Version == versionHash {
-				return v, nil
-			}
-		}
+	if err := r.ensureWritableLocked(); err != nil {
+		return nil, err
 	}
-
-	meta := &SchemaMetadata{
-		Name:       name,
-		Version:    versionHash,
-		Format:     format,
-		RawContent: rawContent,
-		Root:       root,
-		Timestamp:  time.Now(),
-		Active:     true,
-	}
-	if i := strings.Index(name, "/"); i >= 0 {
-		meta.Tenant = name[:i]
-	} else {
-		meta.Tenant = "_"
-	}
-
-	prevActive, hasPrevActive := r.active[name]
-	for _, v := range r.schemas[name] {
-		v.Active = false
-	}
-	r.schemas[name] = append(r.schemas[name], meta)
-	r.active[name] = versionHash
-
 	if r.StoragePath != "" {
-		if err := r.saveToFileLocked(r.StoragePath); err != nil {
-			r.schemas[name] = r.schemas[name][:len(r.schemas[name])-1]
-			if hasPrevActive {
-				r.active[name] = prevActive
-			} else {
-				delete(r.active, name)
-			}
-			return nil, fmt.Errorf("persistence failed, rolling back: %w", err)
+		if err := validateReconstruction(meta); err != nil {
+			return nil, err
 		}
 	}
-	return meta, nil
+	// Reuse historical versions, including legacy JSON versions hashed before
+	// map child order was canonicalized. Never create duplicate version IDs.
+	var existing *SchemaMetadata
+	collision := false
+	for _, previous := range r.schemas[name] {
+		if previous.Format == format {
+			h, err := semanticHash(format, previous.Root)
+			if err != nil {
+				return nil, err
+			}
+			if h == versionHash {
+				// Prefer the active version when a legacy snapshot contains
+				// equivalent JSON schemas with different historical hashes.
+				if existing == nil || previous.Version == r.active[name] {
+					existing = previous
+				}
+			}
+		}
+		if previous.Version == versionHash {
+			collision = true
+		}
+	}
+	if existing != nil && r.active[name] == existing.Version {
+		return copyMetadata(existing), nil
+	}
+	if err := checkHistory(name, format, root, policy, r.schemas[name]); err != nil {
+		return nil, err
+	}
+	if existing == nil && collision {
+		// Keep historical UIR-based IDs while allowing permissive registrations
+		// of different formats whose parsed representations are identical.
+		hash := sha256.Sum256([]byte(format + "\x00" + versionHash))
+		meta.Version = hex.EncodeToString(hash[:])
+		if findVersion(r.registryState, name, meta.Version) != nil {
+			return nil, fmt.Errorf("schema version hash collision")
+		}
+	}
+	next := r.registryState.clone()
+	if existing != nil {
+		setActive(next, name, existing.Version)
+		meta = findVersion(next, name, existing.Version)
+	} else {
+		next.schemas[name] = append(next.schemas[name], meta)
+		setActive(next, name, meta.Version)
+	}
+	if err := r.commitLocked(next); err != nil {
+		return nil, err
+	}
+	return copyMetadata(meta), nil
+}
+
+func tenantForName(name string) string {
+	if i := strings.Index(name, "/"); i >= 0 {
+		return name[:i]
+	}
+	return "_"
+}
+
+func findVersion(state registryState, name, version string) *SchemaMetadata {
+	for _, v := range state.schemas[name] {
+		if v.Version == version {
+			return v
+		}
+	}
+	return nil
+}
+
+func setActive(state registryState, name, version string) {
+	for _, v := range state.schemas[name] {
+		v.Active = v.Version == version
+	}
+	state.active[name] = version
 }
 
 func (r *Registry) GetActive(name string) (*SchemaMetadata, bool) {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
-	activeHash, ok := r.active[name]
-	if !ok {
-		return nil, false
-	}
-	for _, v := range r.schemas[name] {
-		if v.Version == activeHash {
-			return v, true
-		}
-	}
-	return nil, false
+	v := findVersion(r.registryState, name, r.active[name])
+	return copyMetadata(v), v != nil
 }
 
 func (r *Registry) GetVersion(name, version string) (*SchemaMetadata, bool) {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
-	for _, v := range r.schemas[name] {
-		if v.Version == version {
-			return v, true
-		}
-	}
-	return nil, false
+	v := findVersion(r.registryState, name, version)
+	return copyMetadata(v), v != nil
 }
 
 func (r *Registry) Activate(name, version string) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	found := false
-	for _, v := range r.schemas[name] {
-		if v.Version == version {
-			found = true
-			v.Active = true
-			v.Deprecated = false
-		} else {
-			v.Active = false
-		}
+	if err := r.ensureWritableLocked(); err != nil {
+		return err
 	}
-	if !found {
+	if findVersion(r.registryState, name, version) == nil {
 		return fmt.Errorf("version not found")
 	}
-	r.active[name] = version
-	if r.StoragePath != "" {
-		return r.saveToFileLocked(r.StoragePath)
-	}
-	return nil
+	next := r.registryState.clone()
+	setActive(next, name, version)
+	findVersion(next, name, version).Deprecated = false
+	return r.commitLocked(next)
 }
 
 func (r *Registry) Deprecate(name, version string) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	for _, v := range r.schemas[name] {
-		if v.Version == version {
-			v.Deprecated = true
-			if r.StoragePath != "" {
-				return r.saveToFileLocked(r.StoragePath)
-			}
-			return nil
-		}
+	if err := r.ensureWritableLocked(); err != nil {
+		return err
 	}
-	return fmt.Errorf("version not found")
+	if findVersion(r.registryState, name, version) == nil {
+		return fmt.Errorf("version not found")
+	}
+	next := r.registryState.clone()
+	findVersion(next, name, version).Deprecated = true
+	return r.commitLocked(next)
 }
 
 func (r *Registry) DeleteVersion(name, version string) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	vers := r.schemas[name]
-	out := vers[:0]
-	for _, v := range vers {
+	if err := r.ensureWritableLocked(); err != nil {
+		return err
+	}
+	if findVersion(r.registryState, name, version) == nil {
+		return fmt.Errorf("version not found")
+	}
+	next := r.registryState.clone()
+	out := next.schemas[name][:0]
+	for _, v := range next.schemas[name] {
 		if v.Version != version {
 			out = append(out, v)
 		}
 	}
 	if len(out) == 0 {
-		delete(r.schemas, name)
-		delete(r.active, name)
+		delete(next.schemas, name)
+		delete(next.active, name)
 	} else {
-		r.schemas[name] = out
-		if r.active[name] == version {
-			r.active[name] = out[len(out)-1].Version
-			out[len(out)-1].Active = true
+		next.schemas[name] = out
+		if next.active[name] == version {
+			setActive(next, name, out[len(out)-1].Version)
 		}
 	}
-	if r.StoragePath != "" {
-		return r.saveToFileLocked(r.StoragePath)
-	}
-	return nil
+	return r.commitLocked(next)
 }
 
 func (r *Registry) List(name string) []*SchemaMetadata {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
-	return append([]*SchemaMetadata(nil), r.schemas[name]...)
+	var out []*SchemaMetadata
+	for _, meta := range r.schemas[name] {
+		out = append(out, copyMetadata(meta))
+	}
+	return out
+}
+
+func copyMetadata(meta *SchemaMetadata) *SchemaMetadata {
+	if meta == nil {
+		return nil
+	}
+	out := *meta
+	out.RawContent = append([]byte(nil), meta.RawContent...)
+	out.Root = cloneNode(meta.Root)
+	return &out
+}
+
+func cloneNode(n *uir.Node) *uir.Node {
+	if n == nil {
+		return nil
+	}
+	out := n.CloneShallow()
+	out.Value = cloneValue(n.Value)
+	out.DefaultValue = cloneValue(n.DefaultValue)
+	out.TypeExpr = cloneTypeExpr(n.TypeExpr)
+	for _, c := range n.Children {
+		out.AddChild(cloneNode(c))
+	}
+	return out
+}
+
+func cloneTypeExpr(expr *uir.TypeExpr) *uir.TypeExpr {
+	if expr == nil {
+		return nil
+	}
+	return &uir.TypeExpr{Kind: expr.Kind, Name: expr.Name, Of: cloneTypeExpr(expr.Of)}
+}
+
+func cloneValue(v any) any {
+	switch x := v.(type) {
+	case []byte:
+		return append([]byte(nil), x...)
+	case []any:
+		out := make([]any, len(x))
+		for i, el := range x {
+			out[i] = cloneValue(el)
+		}
+		return out
+	case map[string]any:
+		out := make(map[string]any, len(x))
+		for k, el := range x {
+			out[k] = cloneValue(el)
+		}
+		return out
+	default:
+		return v
+	}
+}
+
+func semanticHash(format string, root *uir.Node) (string, error) {
+	// JSON object order is not significant; ParseJSON iterates Go maps.
+	// Array order and declared field order in other formats remain significant.
+	if isSampleFormat(format) {
+		root = cloneNode(root)
+		sortJSONObjects(root)
+	}
+	data, err := json.Marshal(root)
+	if err != nil {
+		return "", fmt.Errorf("failed to marshal UIR for semantic hash: %w", err)
+	}
+	hash := sha256.Sum256(data)
+	return hex.EncodeToString(hash[:]), nil
+}
+
+func sortJSONObjects(n *uir.Node) {
+	if n == nil {
+		return
+	}
+	if n.Type == uir.TypeMap {
+		sort.SliceStable(n.Children, func(i, j int) bool { return n.Children[i].Key < n.Children[j].Key })
+	}
+	for _, c := range n.Children {
+		sortJSONObjects(c)
+	}
 }
 
 func Diff(a, b *uir.Node) map[string][]string {
@@ -228,94 +357,23 @@ func Diff(a, b *uir.Node) map[string][]string {
 	for _, c := range changes {
 		res[c.Kind] = append(res[c.Kind], c.Path)
 	}
+	for k, paths := range res {
+		sort.Strings(paths)
+		unique := paths[:0]
+		for _, p := range paths {
+			if len(unique) == 0 || unique[len(unique)-1] != p {
+				unique = append(unique, p)
+			}
+		}
+		res[k] = unique
+	}
 	return res
 }
 
+// Compatibility retains the legacy UIR-only classification. Use
+// AssessCompatibility for policy checks with format information.
 func Compatibility(oldN, newN *uir.Node) string {
 	return uir.CompatibilityClass(oldN, newN)
-}
-
-func (r *Registry) SaveToFile(filename string) error {
-	r.mu.RLock()
-	defer r.mu.RUnlock()
-	return r.saveToFileLocked(filename)
-}
-
-func (r *Registry) saveToFileLocked(filename string) error {
-	var all []*SchemaMetadata
-	for _, versions := range r.schemas {
-		all = append(all, versions...)
-	}
-	doc := persistedRegistry{
-		FormatVersion: StorageFormatVersion,
-		Active:        r.active,
-		Schemas:       all,
-	}
-	data, err := json.MarshalIndent(doc, "", "  ")
-	if err != nil {
-		return err
-	}
-	tempFile := filename + ".tmp"
-	if err := os.WriteFile(tempFile, data, 0644); err != nil {
-		return err
-	}
-	return os.Rename(tempFile, filename)
-}
-
-func (r *Registry) LoadFromFile(filename string) error {
-	file, err := os.Open(filename)
-	if err != nil {
-		if os.IsNotExist(err) {
-			r.mu.Lock()
-			r.loaded = true
-			r.mu.Unlock()
-			return nil
-		}
-		return err
-	}
-	defer file.Close()
-	data, err := io.ReadAll(file)
-	if err != nil {
-		return err
-	}
-
-	var wrap persistedRegistry
-	var legacy []*SchemaMetadata
-	if err := json.Unmarshal(data, &wrap); err != nil || wrap.FormatVersion == 0 && wrap.Schemas == nil {
-		if err2 := json.Unmarshal(data, &legacy); err2 != nil {
-			return err
-		}
-		wrap.Schemas = legacy
-		wrap.FormatVersion = 1
-		wrap.Active = map[string]string{}
-		for _, m := range legacy {
-			wrap.Active[m.Name] = m.Version
-		}
-	}
-
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	r.schemas = make(map[string][]*SchemaMetadata)
-	r.active = wrap.Active
-	if r.active == nil {
-		r.active = map[string]string{}
-	}
-	for _, meta := range wrap.Schemas {
-		root, err := rebuildRoot(meta)
-		if err != nil {
-			return fmt.Errorf("schema %s@%s reconstruction failed: %w", meta.Name, meta.Version, err)
-		}
-		if root == nil {
-			return fmt.Errorf("schema %s@%s reconstruction produced no UIR (format %s)", meta.Name, meta.Version, meta.Format)
-		}
-		meta.Root = root
-		r.schemas[meta.Name] = append(r.schemas[meta.Name], meta)
-		if _, ok := r.active[meta.Name]; !ok {
-			r.active[meta.Name] = meta.Version
-		}
-	}
-	r.loaded = true
-	return nil
 }
 
 func rebuildRoot(meta *SchemaMetadata) (*uir.Node, error) {
@@ -346,4 +404,29 @@ func rebuildRoot(meta *SchemaMetadata) (*uir.Node, error) {
 	default:
 		return nil, fmt.Errorf("unsupported persisted schema format %q", meta.Format)
 	}
+}
+
+func validateReconstruction(meta *SchemaMetadata) error {
+	if len(meta.RawContent) == 0 {
+		return fmt.Errorf("schema %s@%s raw content is empty", meta.Name, meta.Version)
+	}
+	root, err := rebuildRoot(meta)
+	if err != nil {
+		return fmt.Errorf("schema %s@%s reconstruction failed: %w", meta.Name, meta.Version, err)
+	}
+	if root == nil {
+		return fmt.Errorf("schema %s@%s reconstruction produced no UIR", meta.Name, meta.Version)
+	}
+	expected, err := semanticHash(meta.Format, meta.Root)
+	if err != nil {
+		return err
+	}
+	actual, err := semanticHash(meta.Format, root)
+	if err != nil {
+		return err
+	}
+	if actual != expected {
+		return fmt.Errorf("schema %s@%s raw content does not match the supplied UIR", meta.Name, meta.Version)
+	}
+	return nil
 }
