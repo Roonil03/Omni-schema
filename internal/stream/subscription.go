@@ -45,6 +45,7 @@ type Subscription struct {
 	batchNodes      []*uir.Node
 	OpName          string
 	Lifecycle       SchemaLifecycle
+	lifecycleMu     sync.Mutex
 	Seen            map[string]struct{}
 	seenMu          sync.Mutex
 	Tenant          string
@@ -53,12 +54,12 @@ type Subscription struct {
 
 func NewSubscription() *Subscription {
 	return &Subscription{
-		Queue:         make(chan Frame, 100),
-		Closed:        make(chan struct{}),
-		Fragments:     map[string]*ast.GraphQLFragmentDefinition{},
-		Seen:          map[string]struct{}{},
-		BatchSize:     1,
-		Lifecycle:     SchemaBound,
+		Queue:     make(chan Frame, 100),
+		Closed:    make(chan struct{}),
+		Fragments: map[string]*ast.GraphQLFragmentDefinition{},
+		Seen:      map[string]struct{}{},
+		BatchSize: 1,
+		Lifecycle: SchemaBound,
 	}
 }
 
@@ -69,6 +70,12 @@ func (s *Subscription) Close() {
 	s.closeOnce.Do(func() {
 		close(s.Closed)
 	})
+}
+
+func (s *Subscription) setLifecycle(lifecycle SchemaLifecycle) {
+	s.lifecycleMu.Lock()
+	s.Lifecycle = lifecycle
+	s.lifecycleMu.Unlock()
 }
 
 func (s *Subscription) Remember(id string) bool {
