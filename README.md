@@ -57,6 +57,9 @@ Both use `http://localhost:8080` by default. Replace the Render URL in the examp
 
 - [Credits](./Credits.md) lists contributors and how to request credit.
 - [API reference](./API_DOCUMENTATION.md) covers requests, responses, format limits, and live events.
+- [Backend integration](./docs/backend-integration.md) explains private service calls, strict mode, and reports.
+- [Container guide](./docs/containers.md) covers non-root storage, health checks, and smoke tests.
+- [Independent format checks](./tests/interop/README.md) distinguish tested interoperability from Omni-specific formats.
 - [Contributing](./CONTRIBUTING.md) explains code changes and tests.
 
 ## Statistics and performance

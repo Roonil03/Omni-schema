@@ -156,3 +156,12 @@ the end; the built test images remain available locally for inspection.
 It uses a generated temporary token and never requires a production secret,
 remote host, or registry publication. ARM64 execution on an AMD64 host requires
 emulation support; a native ARM64 runner can execute the same command.
+
+## Image publication
+
+The repository has no existing release workflow or selected image registry.
+Builds and smoke tests create local images only. Versioned publication is deferred
+until the maintainer chooses a registry, version/tag policy, and release trigger.
+No workflow should publish on branch pushes without that decision. A future
+release job should run these checks, build both architectures, and attach an
+immutable version tag and digest before publication.

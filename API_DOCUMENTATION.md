@@ -21,7 +21,7 @@ Each checkmark links to the endpoint's inputs, output, and limits.
 | GET | `/readyz` | Check registry initialization | [✓](#readiness) |
 | GET | `/metrics` | Get counters and timing measurements | [✓](#metrics) |
 
-The lifecycle endpoints accept the methods shown by convention; their handlers do not currently reject other methods. Health and metrics handlers also do not enforce GET. Conversion, registration, and event injection do enforce their listed methods. See [route handling](./cmd/server/main.go).
+The server enforces the listed methods and returns `405` with `Allow` for a mismatch. JSON operation responses use `application/json`. The machine-readable [OpenAPI contract](./openapi.json) covers HTTP requests, authentication, outputs, errors, and headers. WebSocket message details are described below.
 
 [Formats](#formats) · [Conversion flow](#how-conversion-works) · [Authentication](#authentication-and-client-identity) · [Errors](#4-http-status-codes--error-handling) · [Configuration](#configuration) · [Performance](#performance-measurements)
 
@@ -33,11 +33,11 @@ Commands here use Bash, a running local server, and no token. For a protected se
 
 ## Authentication and client identity
 
-Set `OMNI_ENV=production` and `OMNI_API_TOKEN` to protect conversion, schema operations, subscriptions, and event injection. Send the exact configured token as `Authorization: Bearer <token>` or `X-API-Token: <token>`. Setting a token also protects these endpoints outside production. Production without a configured token returns `401`. Health, readiness, and metrics are not token-protected. See [authentication checks](./cmd/server/main.go).
+Set `OMNI_ENV=production` and `OMNI_API_TOKEN` to protect conversion, schema operations, subscriptions, and event injection. Send a configured token as `Authorization: Bearer <token>` or `X-API-Token: <token>`. The shared token is an administrator credential. Optional `OMNI_TENANT_TOKENS` maps tenant names to distinct scoped tokens. Production without an accepted token returns `401`. Health, readiness, and metrics remain unauthenticated for private-network monitoring. See [deployment security](./docs/security.md).
 
-The rate limit [maximum requests in a time window] is 120 requests per minute per client key, across all routes. The key uses the first `X-Forwarded-For` address plus a token fingerprint [hash identifying the supplied token], when present. Without a forwarded address it uses the token fingerprint, or the remote host when no token is supplied. A rejected request returns `429` and `Retry-After` seconds. Configure a trusted proxy [server forwarding client requests] to replace client-supplied forwarding headers. See [rate-limit code and tests](./cmd/server/rate_limit_test.go).
+The rate limit [maximum requests in a time window] is 120 requests per minute per client key, across all routes. The key combines the client address and authenticated administrator or tenant identity. Invalid tokens share the anonymous quota. Forwarded addresses are ignored unless the socket peer is in `OMNI_TRUSTED_PROXIES`. The trusted chain is walked from right to left until an untrusted address is reached. A rejected request returns `429` and `Retry-After` seconds. See [proxy configuration and resource bounds](./docs/security.md).
 
-`X-Tenant-ID`, or the `tenant` query parameter, prefixes names during registration, listing, conversion lookup, and subscription lookup. This is a naming convention, not separate authentication for each tenant [group with its own schema names]. Activation, deprecation, and diff require the full prefixed name in `name`; they do not apply that header themselves. See [tenant handling](./cmd/server/main.go).
+With scoped credentials, schema names are prefixed by the authenticated tenant [group with its own schemas]. Explicit other-tenant names or headers are rejected. `X-Tenant-ID` or `tenant` lets administrators select a namespace; those names alone never grant authorization. All schema operations apply the same scope. See [tenant authorization](./docs/security.md#credentials-and-tenants).
 
 `X-Request-ID` is echoed on responses, or generated when absent. Treat it as a request label, not an authentication value.
 
@@ -70,7 +70,7 @@ Protobuf and Cap'n Proto require a registered schema for faithful field names an
 
 HTTP GraphQL output is SDL [text that defines GraphQL types]. It is a schema description, not a data round trip. The GraphQL decoder accepts result JSON or supported SDL through [ParseGraphQL](./internal/codec/graphql.go). Subscriptions produce selected result data. The project does not implement a full GraphQL query execution engine.
 
-Avro uses OCF [Avro's file container] with the null codec [uncompressed file blocks]. Parquet uses the project's `PAR1` subset with PLAIN pages [values stored without a page encoding transform]. HDF5 uses its signature, superblock v0 [file layout header], and contiguous datasets. Internal round trips do not establish compatibility with all external readers. See [Avro](./internal/codec/avro.go), [Parquet](./internal/codec/parquet.go), [HDF5](./internal/codec/hdf5.go), and [interoperability tests](./internal/codec/interop_test.go).
+Avro uses OCF [Avro's file container] with the null codec [uncompressed file blocks]. Independent Protobuf and Avro checks cover the documented subset in both directions. The current Parquet and HDF5 bytes are Omni-specific representations; independent readers reject them. Their standard signatures do not make them interoperable standard files. See [independent tests and feature limits](./tests/interop/README.md) before choosing a file format for an external application.
 
 OData supports JSON response objects containing `@odata.context`, `@odata.type`, and `value`, with supported EDM [OData's data type model] annotations. It does not execute `$filter`, `$expand`, or other OData queries. See [OData](./internal/codec/odata.go).
 
@@ -144,7 +144,7 @@ An explicitly named missing schema returns `404`. Missing or ambiguous named typ
 
 ### Conversion output
 
-Success is `200` with raw bytes, not a JSON download envelope [object wrapping a separate file]:
+Success is `200` with raw bytes by default. The opt-in `report=true` parameter returns a JSON envelope [object wrapping the bytes and report] instead:
 
 | Header | Returned value |
 | :--- | :--- |
@@ -154,7 +154,13 @@ Success is `200` with raw bytes, not a JSON download envelope [object wrapping a
 | `X-Request-ID` | Supplied or generated request label |
 | `X-Conversion-Kind` | `lossless`, `safe_coercion`, or `lossy` |
 
-Uploads keep the filename base. Raw requests use `converted.ext`. The conversion-kind header reflects the schema projection report; it does not certify compatibility or full value preservation for every format. Inspect output when changing schemas or using limited formats. See [response writing](./cmd/server/main.go) and [conversion reporting](./internal/uir/compat.go).
+Uploads keep the filename base. Raw requests use `converted.ext`. The conversion-kind header reflects detected projection and target-format changes; it does not certify compatibility or full value preservation. See [conversion reporting](./docs/conversions.md).
+
+### Reports and strict mode
+
+Add `?report=true` for JSON containing `format`, `contentType`, `filename`, `encoding: "base64"`, `payload`, and `report`. Decode the base64 payload before reading the target bytes. The report includes `kind`, `lossy`, and up to 1,024 entries with `path`, `kind`, `category`, and `detail`. `omitted` counts entries beyond the limit; loss detection still affects the overall classification.
+
+Add `?strict=true` to reject detected loss with `422` and a JSON body containing `error` and `report`. This works with raw downloads or report envelopes. Known field drops, precision loss, shape changes, and unsupported metadata can trigger rejection. Safe coercions [type changes classified as preserving useful information] are reported but accepted. No report claims that undetected loss is impossible. See [examples and detection limits](./docs/conversions.md) and [backend integration](./docs/backend-integration.md).
 
 ## 2. Custom schema ingestion
 
@@ -186,7 +192,7 @@ curl --fail-with-body -OJ \
 
 Registration returns `200` with a JSON object containing `status: "registered"`, `name`, `version`, and `format: "protobuf"`. The version is a full 64-character SHA-256 hash [identifier calculated from the parsed schema]. Copy the actual returned value for lifecycle operations; no fixed example version will match your schema.
 
-Registration makes the version active. Re-registering the current parsed schema returns its existing metadata. Stored versions include original schema bytes and metadata. Persistence failures return `500`; unsupported or invalid schema input returns `422`. See the [registry](./internal/registry/registry.go).
+Registration makes the version active. Re-registering a retained equivalent schema reuses its version rather than appending a duplicate. Stored versions include original schema bytes and metadata. Persistence failures return `500`; oversized uploads return `413`; invalid schema input returns `422`. Set `REGISTRY_COMPATIBILITY` to `backward`, `forward`, or `full` for transitive [checked against every retained version] registration policies. It defaults to `none`. Policy rejection returns `409` with paths, directions, historical versions, and reasons. See [registry durability and policy rules](./docs/registry.md).
 
 ### List schema versions
 
@@ -229,7 +235,7 @@ curl --fail-with-body \
   "http://localhost:8080/system/schema/diff?name=user&from=OLD_HASH&to=NEW_HASH"
 ```
 
-Success returns a JSON object with `diff` containing `added`, `removed`, and `changed` field paths, plus `compatibility` set to `backward`, `forward`, `full`, or `breaking`. Missing versions return `404`. Lifecycle and diff handlers currently do not explicitly set a JSON content type; parse their body as JSON. See [schema diff](./internal/registry/registry.go) and [compatibility rules](./internal/uir/schema.go).
+Success returns a JSON object with `diff` containing `added`, `removed`, and `changed` field paths, plus the existing `compatibility` classification. `assessment` adds a format-aware classification and directional issues for this pair. Missing versions return `404`. A pairwise result does not guarantee acceptance against every historical version. See [policy rules and limits](./docs/registry.md#compatibility-policies).
 
 ## 3. Real-time GraphQL subscriptions (WebSockets)
 
@@ -247,7 +253,7 @@ Query parameters:
 | `sourceType` / `targetType` | Named types for schema-bound binary data |
 | `batchSize` | Container events per output; defaults to 16 for Avro, Parquet, HDF5 and 1 otherwise |
 
-Use the exact advertised format identifiers here. An explicitly requested missing schema is reported after connection upgrade; clients must handle connection closure as well as HTTP errors. Use `batchSize=1` when each container event needs immediate output. There is no timer-based flush of a partial batch. See [subscription handling](./cmd/server/main.go) and [batching](./internal/stream/broker.go).
+Use the exact advertised format identifiers here. An explicitly requested missing schema returns `404` before upgrade. Batch sizes must be 1 through 64. Use `batchSize=1` when each container event needs immediate output. There is no timer-based flush of a partial batch. Each connection permits 32 subscriptions; the process permits 64 connections. See [resource limits](./docs/security.md#resource-limits).
 
 Send these JSON text messages in order:
 
@@ -289,7 +295,7 @@ Delivery is best effort, at most once [an event may be missed, never replayed]. 
 
 ### Event injection
 
-`POST /dev/events` is for local testing. It is disabled by the supplied Compose and Render configurations. Production requires `OMNI_DEV_EVENTS=1` and a valid token to enable it. Keep it disabled on public deployments. See [event handling](./cmd/server/main.go).
+`POST /dev/events` is for local testing. It is disabled by the supplied Compose and Render configurations. Production requires `OMNI_DEV_EVENTS=1` and a valid token to enable it. When tenant tokens are configured, only the administrator may publish. Select event scope with `X-Tenant-ID` or `tenant`; subscribers receive only events in their own tenant scope. An omitted tenant targets the unscoped stream, not all tenants. Keep injection disabled on public deployments. See [event handling](./cmd/server/main.go).
 
 For local testing only, set `OMNI_DEV_EVENTS=1`, restart the server, and publish:
 
@@ -301,7 +307,7 @@ curl --fail-with-body http://localhost:8080/dev/events \
 
 The JSON envelope accepts `type`, `data`, optional `format` (default `json`), and optional `id`. Missing data becomes `{}`. For binary input, send raw bytes with `?source=cbor&type=transactionUpdated`. `X-Event-Format` is a fallback for `source`. Missing binary event type defaults to `event`.
 
-Success returns `200` with body `{"status":"published"}`; the handler does not explicitly set JSON content type. It confirms publication, not receipt by every subscriber. Decode or encoding errors can drop individual subscriber delivery. Event bodies are limited to 5 MiB; raw publication is not a substitute for validating conversion output.
+Success returns `200` with `application/json` and body `{"status":"published"}`. It confirms publication, not receipt by every subscriber. Decode or encoding errors can drop individual subscriber delivery. Event bodies are limited to 5 MiB; raw publication is not a substitute for validating conversion output.
 
 ### Operations & telemetry
 
@@ -317,7 +323,7 @@ Success returns `200` with body `{"status":"published"}`; the handler does not e
 
 `GET /metrics` returns `200` and `application/json`. Fields include `http_requests_total`, `websocket_conns_active`, `schemas_registered_total`, `events_published_total`, `events_dropped_total`, and `conversion_failures_total`.
 
-`latency_ms` has `parse`, `convert`, `encode`, and `stream`, each containing `count`, `p50`, `p95`, and `p99`. Percentiles [times below which a percentage of samples fall] use up to 4,096 retained timings. Counts are process-local and reset on restart. These are instrumented operations, not a complete access log; not every request or dropped event increments every named counter. See [metrics implementation](./internal/telemetry/telemetry.go) and [handler instrumentation](./cmd/server/main.go).
+`latency_ms` has `parse`, `convert`, `encode`, `stream`, and `http`, each containing `count`, `p50`, `p95`, and `p99`. Percentiles [times below which a percentage of samples fall] use up to 4,096 retained timings. New counters include `requests_observed_total`, `client_errors_total`, `server_errors_total`, and `registry_errors_total`. Counts reset on restart. HTTP time for a WebSocket covers the connection lifetime. See [measurement scope and repeatable workloads](./docs/benchmarks.md).
 
 ## 4. HTTP status codes & error handling
 
@@ -331,10 +337,12 @@ Most failures are plain text bodies from the server, not a standard JSON error o
 | `403` | Event injection disabled |
 | `404` | Named schema or compared version missing, or unknown route |
 | `405` | Wrong method on handlers that enforce methods |
-| `422` | Invalid or unsupported schema registration input |
+| `409` | Registration rejected by configured compatibility policy |
+| `413` | Schema upload exceeds the body limit |
+| `422` | Invalid schema registration or strict-mode detected loss |
 | `429` | Client rate limit exhausted; follow `Retry-After` |
 | `500` | Registry persistence or non-CBOR target encoding failure |
-| `503` | Registry not initialized |
+| `503` | Registry not initialized or concurrent request capacity exhausted |
 
 Unknown source and target identifiers return `400`. Encoding errors involving CBOR return `400`. Other unsupported target values may still produce `500`; consult format limits and inspect the response. Use `curl --fail-with-body` to fail on error responses while retaining their text.
 
@@ -347,8 +355,13 @@ Unknown source and target identifiers return `400`. Encoding errors involving CB
 | `OMNI_ENV` | `production` requires a token and restricts event injection |
 | `OMNI_API_TOKEN` | Required token on protected routes when configured |
 | `OMNI_DEV_EVENTS` | `0` disables injection; `1` explicitly permits it in production |
+| `OMNI_TENANT_TOKENS` | JSON map of tenant names to distinct scoped secret tokens |
+| `OMNI_TRUSTED_PROXIES` | Trusted proxy CIDR ranges; empty ignores forwarded addresses |
+| `REGISTRY_COMPATIBILITY` | `none` (default), `backward`, `forward`, or `full` registration policy |
 
 See [server defaults](./cmd/server/main.go), [Docker Compose](./Docker/docker-compose.yml), and [Render configuration](./render.yaml). Compose stores the registry in a named volume. Render selects the free Singapore service, builds `main`, and disables automatic deployment. Its registry file is under `/tmp` with no persistent disk configured. Keep original schema files for re-registration.
+
+The image runs as UID/GID `65532:65532` and includes a shell-free readiness probe. See [container smoke tests](./docs/containers.md), [backup and restore](./docs/registry.md#backup-and-restore), and [private backend integration](./docs/backend-integration.md). Registry storage supports one writer process; do not share a file among replicas.
 
 ## Performance measurements
 

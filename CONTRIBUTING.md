@@ -86,6 +86,8 @@ For a new format, update [registration](./internal/codec/registry.go), [identifi
 
 ## Run checks
 
+Run [independent interoperability tests](./tests/interop/README.md) for changes affecting Protobuf, Avro, Parquet, or HDF5. Keep external test packages isolated from production Go dependencies. Update [OpenAPI](./openapi.json) and the [API reference](./API_DOCUMENTATION.md) when changing HTTP behavior. Run the [container smoke test](./docs/containers.md) for packaging, storage, authentication, or lifecycle changes. See [parser fuzz targets](./docs/conversions.md) and [repeatable benchmarks](./docs/benchmarks.md) for wider coverage.
+
 Format changed Go files, then run all package tests, the race detector [check for unsafe concurrent memory access], and static checks [checks without running the server]:
 
 ```bash

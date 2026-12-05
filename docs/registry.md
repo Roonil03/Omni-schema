@@ -116,8 +116,11 @@ writers interoperate.
   operation mappings. Adding output fields is backward-compatible; removing them
   is not. Removing input fields or adding required inputs is incompatible for
   existing clients. Output non-null constraints may strengthen, while input
-  constraints may relax; nested lists are checked recursively. Defaults not
-  represented in UIR may cause a conservative rejection. Enum/union checks
+  constraints may relax; nested lists are checked recursively. Supported scalar
+  argument and input-field defaults are preserved in version fingerprints;
+  changing or removing an existing default is conservatively incompatible.
+  Composite defaults and defaults on output fields are rejected by the parser.
+  This is schema governance, not a GraphQL argument execution engine. Enum/union checks
   preserve existing members directionally without full input/output usage
   analysis; custom directives and execution semantics are outside scope.
 - JSON, OData and JSON-shaped Avro registrations: these parsers expose sample
@@ -134,3 +137,13 @@ writers interoperate.
 Use the pairwise diff endpoint to inspect a specific old/new pair. A successful
 pairwise comparison does not imply acceptance by a transitive registration
 policy if another retained version is incompatible.
+
+## Database follow-up
+
+The supported deployment remains a single process with local persistent storage.
+A database is a separate change when multiple replicas, transactions across
+services, or large histories become requirements. It needs a storage interface,
+migrations, recovery tests, and a deployment/driver policy compatible with the
+project's standard-library-only production constraint. `database/sql` does not
+bundle database drivers. No existing requirement here justifies adding a new
+external storage service or changing the dependency rule as part of this update.
