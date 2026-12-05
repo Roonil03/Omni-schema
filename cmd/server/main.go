@@ -3,7 +3,6 @@ package main
 import (
 	"context"
 	"crypto/rand"
-	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -11,7 +10,7 @@ import (
 	"io"
 	"log"
 	"math"
-	"net"
+	"mime"
 	"net/http"
 	"os"
 	"os/signal"
@@ -34,12 +33,16 @@ import (
 )
 
 func main() {
+	if _, err := registry.ParseCompatibilityPolicy(os.Getenv("REGISTRY_COMPATIBILITY")); err != nil {
+		log.Fatal("invalid REGISTRY_COMPATIBILITY")
+	}
 	path := os.Getenv("REGISTRY_PATH")
 	if path == "" {
 		path = "registry_store.json"
 	}
 	registry.Default.StoragePath = path
 	if err := registry.Default.LoadFromFile(path); err != nil {
+		telemetry.RegistryErrors.Add(1)
 		fmt.Printf("Note: could not load %s: %v\n", path, err)
 	}
 
@@ -83,17 +86,18 @@ func newMux() http.Handler {
 	mux.HandleFunc("/system/schema/activate", withCommon(requireSensitiveAuth(schemaActivateHandler)))
 	mux.HandleFunc("/system/schema/deprecate", withCommon(requireSensitiveAuth(schemaDeprecateHandler)))
 	mux.HandleFunc("/system/schema/diff", withCommon(requireSensitiveAuth(schemaDiffHandler)))
-	mux.HandleFunc("/morph/", withCommon(requireSensitiveAuth(morphHandler)))
-	mux.HandleFunc("/morph", withCommon(requireSensitiveAuth(morphHandler)))
-	mux.HandleFunc("/graphql/subscriptions", subscriptionHandler)
+	morph := limitConcurrent(requireSensitiveAuth(morphHandler), 32)
+	mux.HandleFunc("/morph/", morph)
+	mux.HandleFunc("/morph", morph)
+	mux.HandleFunc("/graphql/subscriptions", limitConcurrent(onlyMethods(subscriptionHandler, http.MethodGet), 64))
 	mux.HandleFunc("/dev/events", withCommon(requireSensitiveAuth(devEventHandler)))
-	mux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("/healthz", onlyMethods(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		json.NewEncoder(w).Encode(map[string]any{"status": "ok", "metrics": telemetry.GetMetricsSnapshot()})
-	})
-	mux.HandleFunc("/readyz", readyHandler)
-	mux.HandleFunc("/metrics", metricsHandler)
-	return requestIDMiddleware(newRateLimiter(120, time.Minute).middleware(mux))
+	}, http.MethodGet))
+	mux.HandleFunc("/readyz", onlyMethods(readyHandler, http.MethodGet))
+	mux.HandleFunc("/metrics", onlyMethods(metricsHandler, http.MethodGet))
+	return requestIDMiddleware(observeHTTP(newRateLimiter(120, time.Minute).middleware(mux)))
 }
 
 func withCommon(next http.HandlerFunc) http.HandlerFunc { return next }
@@ -101,6 +105,9 @@ func withCommon(next http.HandlerFunc) http.HandlerFunc { return next }
 func requestIDMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		id := r.Header.Get("X-Request-ID")
+		if len(id) > 128 || strings.IndexFunc(id, func(c rune) bool { return c < 33 || c > 126 }) >= 0 {
+			id = ""
+		}
 		if id == "" {
 			id = newID()
 		}
@@ -131,6 +138,20 @@ func (l *rateLimiter) middleware(next http.Handler) http.Handler {
 		now := time.Now()
 		key := rateLimitKey(r)
 		l.mu.Lock()
+		// Expire idle keys and bound memory even when client identities vary.
+		if len(l.clients) >= 4096 {
+			for k, existing := range l.clients {
+				if !now.Before(existing.resetAt) {
+					delete(l.clients, k)
+				}
+			}
+			if _, exists := l.clients[key]; !exists && len(l.clients) >= 4096 {
+				l.mu.Unlock()
+				w.Header().Set("Retry-After", "60")
+				http.Error(w, "rate limit capacity reached", http.StatusTooManyRequests)
+				return
+			}
+		}
 		entry := l.clients[key]
 		if entry.resetAt.IsZero() || !now.Before(entry.resetAt) {
 			entry = rateLimitEntry{resetAt: now.Add(l.window)}
@@ -152,31 +173,15 @@ func (l *rateLimiter) middleware(next http.Handler) http.Handler {
 }
 
 func rateLimitKey(r *http.Request) string {
-	forwardedFor := strings.TrimSpace(strings.Split(r.Header.Get("X-Forwarded-For"), ",")[0])
-	credential := r.Header.Get("X-API-Token")
-	if credential == "" {
-		authorization := strings.TrimSpace(r.Header.Get("Authorization"))
-		if len(authorization) > len("Bearer ") && strings.EqualFold(authorization[:len("Bearer ")], "Bearer ") {
-			credential = strings.TrimSpace(authorization[len("Bearer "):])
-		}
+	// Invalid token rotation must not grant fresh quotas.
+	tenant, admin, ok := authorizedTenant(r)
+	identity := "anonymous"
+	if ok && admin {
+		identity = "admin"
+	} else if ok && tenant != "" {
+		identity = "tenant:" + tenant
 	}
-
-	credentialKey := ""
-	if credential != "" {
-		digest := sha256.Sum256([]byte(credential))
-		credentialKey = hex.EncodeToString(digest[:8])
-	}
-	if forwardedFor != "" {
-		return "forwarded:" + forwardedFor + "|credential:" + credentialKey
-	}
-	if credentialKey != "" {
-		return "credential:" + credentialKey
-	}
-	remoteHost := r.RemoteAddr
-	if host, _, err := net.SplitHostPort(r.RemoteAddr); err == nil {
-		remoteHost = host
-	}
-	return "remote:" + remoteHost
+	return clientAddress(r) + "|" + identity
 }
 
 func newID() string {
@@ -186,16 +191,7 @@ func newID() string {
 }
 
 func writeAuthOK(r *http.Request) bool {
-	tok := os.Getenv("OMNI_API_TOKEN")
-	if tok == "" {
-		return true
-	}
-	got := r.Header.Get("Authorization")
-	got = strings.TrimPrefix(got, "Bearer ")
-	if got == tok {
-		return true
-	}
-	return r.Header.Get("X-API-Token") == tok
+	return authorizeRequest(r)
 }
 
 func productionLocked() bool {
@@ -204,33 +200,30 @@ func productionLocked() bool {
 
 func requireSensitiveAuth(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		if r.Method == http.MethodGet && !productionLocked() && os.Getenv("OMNI_API_TOKEN") == "" {
-			next(w, r)
+		if !writeAuthOK(r) {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
 			return
-		}
-		if productionLocked() && os.Getenv("OMNI_API_TOKEN") == "" {
-			http.Error(w, "OMNI_API_TOKEN is required in production", http.StatusUnauthorized)
-			return
-		}
-		if os.Getenv("OMNI_API_TOKEN") != "" || productionLocked() {
-			if !writeAuthOK(r) {
-				http.Error(w, "unauthorized", http.StatusUnauthorized)
-				return
-			}
 		}
 		next(w, r)
 	}
 }
 
 func tenantKey(r *http.Request, name string) string {
-	t := r.Header.Get("X-Tenant-ID")
-	if t == "" {
-		t = r.URL.Query().Get("tenant")
+	return scopedName(r, name)
+}
+
+// eventTenant uses the authenticated tenant for tenant credentials. Admins and
+// legacy unauthenticated development requests can choose an explicit namespace;
+// an empty namespace never acts as a wildcard.
+func eventTenant(r *http.Request) string {
+	tenant, admin, ok := authorizedTenant(r)
+	if ok && !admin && tenant != "" {
+		return tenant
 	}
-	if t == "" {
-		return name
+	if tenant = r.Header.Get("X-Tenant-ID"); tenant != "" {
+		return tenant
 	}
-	return registry.Namespaced(t, name)
+	return r.URL.Query().Get("tenant")
 }
 
 func readyHandler(w http.ResponseWriter, r *http.Request) {
@@ -312,13 +305,28 @@ func schemaHandler(w http.ResponseWriter, r *http.Request) {
 	format := codec.NormalizeFormat(ext)
 	rootNode, err := parseSchema(format, body)
 	if err != nil {
-		http.Error(w, err.Error(), 422)
+		if err.Error() == "Unsupported schema format" {
+			http.Error(w, "Unsupported schema format", 422)
+			return
+		}
+		http.Error(w, "invalid or unsupported schema", 422)
 		return
 	}
 
-	meta, err := registry.Default.Register(schemaName, format, body, rootNode)
+	policy, err := registry.ParseCompatibilityPolicy(os.Getenv("REGISTRY_COMPATIBILITY"))
 	if err != nil {
-		http.Error(w, fmt.Sprintf("Registration Error: %v", err), 500)
+		http.Error(w, "invalid compatibility policy configuration", 500)
+		return
+	}
+	meta, err := registry.Default.RegisterWithPolicy(schemaName, format, body, rootNode, policy)
+	if err != nil {
+		var incompatibility *registry.CompatibilityError
+		if errors.As(err, &incompatibility) {
+			writeJSON(w, http.StatusConflict, incompatibility)
+			return
+		}
+		telemetry.RegistryErrors.Add(1)
+		http.Error(w, "schema registration storage error", 500)
 		return
 	}
 	telemetry.HttpRequests.Add(1)
@@ -360,27 +368,42 @@ func parseSchema(ext string, body []byte) (*uir.Node, error) {
 }
 
 func schemaActivateHandler(w http.ResponseWriter, r *http.Request) {
-	name := r.URL.Query().Get("name")
+	if r.Method != http.MethodPost {
+		w.Header().Set("Allow", "POST")
+		http.Error(w, "method not allowed", 405)
+		return
+	}
+	name := tenantKey(r, r.URL.Query().Get("name"))
 	ver := r.URL.Query().Get("version")
 	if err := registry.Default.Activate(name, ver); err != nil {
 		http.Error(w, err.Error(), 400)
 		return
 	}
-	json.NewEncoder(w).Encode(map[string]string{"status": "activated", "name": name, "version": ver})
+	writeJSON(w, 200, map[string]string{"status": "activated", "name": name, "version": ver})
 }
 
 func schemaDeprecateHandler(w http.ResponseWriter, r *http.Request) {
-	name := r.URL.Query().Get("name")
+	if r.Method != http.MethodPost {
+		w.Header().Set("Allow", "POST")
+		http.Error(w, "method not allowed", 405)
+		return
+	}
+	name := tenantKey(r, r.URL.Query().Get("name"))
 	ver := r.URL.Query().Get("version")
 	if err := registry.Default.Deprecate(name, ver); err != nil {
 		http.Error(w, err.Error(), 400)
 		return
 	}
-	json.NewEncoder(w).Encode(map[string]string{"status": "deprecated"})
+	writeJSON(w, 200, map[string]string{"status": "deprecated"})
 }
 
 func schemaDiffHandler(w http.ResponseWriter, r *http.Request) {
-	name := r.URL.Query().Get("name")
+	if r.Method != http.MethodGet {
+		w.Header().Set("Allow", "GET")
+		http.Error(w, "method not allowed", 405)
+		return
+	}
+	name := tenantKey(r, r.URL.Query().Get("name"))
 	from := r.URL.Query().Get("from")
 	to := r.URL.Query().Get("to")
 	a, ok1 := registry.Default.GetVersion(name, from)
@@ -390,7 +413,7 @@ func schemaDiffHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	d := registry.Diff(a.Root, b.Root)
-	json.NewEncoder(w).Encode(map[string]any{"diff": d, "compatibility": registry.Compatibility(a.Root, b.Root)})
+	writeJSON(w, 200, map[string]any{"diff": d, "compatibility": registry.Compatibility(a.Root, b.Root), "assessment": registry.AssessCompatibility(a.Format, b.Format, a.Root, b.Root)})
 }
 
 func morphHandler(w http.ResponseWriter, r *http.Request) {
@@ -399,6 +422,16 @@ func morphHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	telemetry.HttpRequests.Add(1)
+	strict, err := queryBool(r, "strict")
+	if err != nil {
+		http.Error(w, "strict must be true or false", 400)
+		return
+	}
+	wantReport, err := queryBool(r, "report")
+	if err != nil {
+		http.Error(w, "report must be true or false", 400)
+		return
+	}
 	r.Body = http.MaxBytesReader(w, r.Body, 10<<20)
 	reqID := r.Header.Get("X-Request-ID")
 
@@ -430,11 +463,11 @@ func morphHandler(w http.ResponseWriter, r *http.Request) {
 	srcMeta, srcOK := lookup(sourceSchemaParam)
 	tgtMeta, tgtOK := lookup(targetSchemaParam)
 	if sourceSchemaParam != "" && !srcOK {
-		http.Error(w, fmt.Sprintf("source schema %s not found", sourceSchemaParam), 404)
+		http.Error(w, "source schema not found", 404)
 		return
 	}
 	if targetSchemaParam != "" && !tgtOK {
-		http.Error(w, fmt.Sprintf("target schema %s not found", targetSchemaParam), 404)
+		http.Error(w, "target schema not found", 404)
 		return
 	}
 
@@ -461,6 +494,12 @@ func morphHandler(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
+	if strict {
+		if err := codec.ValidateDetectedFormat(source, body); err != nil {
+			http.Error(w, "declared source format conflicts with payload", http.StatusBadRequest)
+			return
+		}
+	}
 
 	decOpts := codec.Options{TypeName: sourceType, RequireType: codec.RequiresExternalSchema(source) && srcMeta != nil}
 	if srcMeta != nil {
@@ -471,12 +510,12 @@ func morphHandler(w http.ResponseWriter, r *http.Request) {
 	dataNode, parseErr := codec.DecodePayload(source, body, decOpts)
 	telemetry.ObserveParse(time.Since(t0))
 	if parseErr != nil {
-		http.Error(w, fmt.Sprintf("Error parsing %s: %v", source, parseErr), 400)
+		http.Error(w, "source data could not be decoded", 400)
 		return
 	}
 
 	outputNode := dataNode
-	report := &uir.ConversionReport{}
+	report := &uir.ConversionReport{Entries: make([]uir.ConversionEntry, 0)}
 	if tgtMeta != nil && tgtMeta.Root != nil {
 		schemaTarget, err := uir.ResolvePayloadType(tgtMeta.Root, targetType)
 		if err != nil {
@@ -497,18 +536,21 @@ func morphHandler(w http.ResponseWriter, r *http.Request) {
 		}
 		planKey := uir.PlanCacheKey(sourceName, sourceType, tgtMeta.Name, targetType, sourceVersion, tgtMeta.Version)
 		plan := uir.GetOrCompilePlan(planKey, dataNode, schemaTarget, projOpts)
-		// Cached plans must not retain a report shared by concurrent requests.
-		requestPlan := *plan
-		requestPlan.Options.Report = report
 		t1 := time.Now()
-		projected, err := uir.ApplyPlan(dataNode, &requestPlan)
+		projected, err := uir.ApplyPlan(dataNode, plan)
 		telemetry.ObserveConvert(time.Since(t1))
 		if err != nil {
 			telemetry.ConversionFailures.Add(1)
-			http.Error(w, fmt.Sprintf("Schema validation/projection error: %v", err), 400)
+			http.Error(w, "schema validation or field mapping failed", 400)
 			return
 		}
 		outputNode = projected
+	}
+	codec.AnalyzeConversion(source, target, dataNode, outputNode, report)
+	w.Header().Set("X-Conversion-Kind", report.Kind.String())
+	if strict && report.Lossy {
+		writeJSON(w, http.StatusUnprocessableEntity, map[string]any{"error": "detected conversion loss", "report": report})
+		return
 	}
 
 	encOpts := codec.Options{TypeName: targetType, RequireType: codec.RequiresExternalSchema(target) && tgtMeta != nil}
@@ -545,6 +587,11 @@ func morphHandler(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, fmt.Sprintf("Error synthesizing %s: conversion produced an empty payload", target), http.StatusBadRequest)
 		return
 	}
+	if wantReport {
+		ext, contentType := targetFileInfo(target)
+		writeJSON(w, http.StatusOK, map[string]any{"format": target, "contentType": contentType, "filename": "converted." + ext, "encoding": "base64", "payload": out, "report": report})
+		return
+	}
 
 	ext, ctype := targetFileInfo(target)
 	baseName := "converted"
@@ -558,7 +605,7 @@ func morphHandler(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	w.Header().Set("Content-Type", ctype)
-	w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=\"%s.%s\"", baseName, ext))
+	w.Header().Set("Content-Disposition", mime.FormatMediaType("attachment", map[string]string{"filename": baseName + "." + ext}))
 	w.Header().Set("Content-Length", fmt.Sprintf("%d", len(out)))
 	w.Header().Set("X-Conversion-Kind", report.Kind.String())
 	w.Header().Set("X-Request-ID", reqID)
@@ -679,31 +726,27 @@ func targetFileInfo(target string) (ext string, contentType string) {
 }
 
 func subscriptionHandler(w http.ResponseWriter, r *http.Request) {
-	telemetry.HttpRequests.Add(1)
-	telemetry.WebSocketConns.Add(1)
-	defer telemetry.WebSocketConns.Add(^uint64(0))
-
-	if productionLocked() || os.Getenv("OMNI_API_TOKEN") != "" {
-		if productionLocked() && os.Getenv("OMNI_API_TOKEN") == "" {
-			http.Error(w, "OMNI_API_TOKEN is required in production", http.StatusUnauthorized)
-			return
-		}
-		if !writeAuthOK(r) {
-			http.Error(w, "unauthorized", http.StatusUnauthorized)
-			return
-		}
-	}
-
-	conn, err := network.UpgradeToWebSocket(w, r)
-	if err != nil {
-		http.Error(w, "WebSocket Upgrade Failed", 400)
+	if !writeAuthOK(r) {
+		http.Error(w, "unauthorized", 401)
 		return
 	}
-	conn.SetDeadlines(60*time.Second, 30*time.Second, 20*time.Second)
-	pingStop := make(chan struct{})
-	defer close(pingStop)
-	conn.StartPinger(pingStop)
-
+	batchSize := 1
+	if value := r.URL.Query().Get("batchSize"); value != "" {
+		parsed, err := strconv.Atoi(value)
+		if err != nil || parsed < 1 || parsed > 64 {
+			http.Error(w, "batchSize must be between 1 and 64", 400)
+			return
+		}
+		batchSize = parsed
+	} else if codec.IsContainerFormat(r.URL.Query().Get("target")) {
+		batchSize = 16
+	}
+	if target := r.URL.Query().Get("target"); target != "" {
+		if _, err := codec.GetEncoder(target); err != nil {
+			http.Error(w, "unsupported subscription target", 400)
+			return
+		}
+	}
 	schemaName := r.URL.Query().Get("schema")
 	if schemaName == "" {
 		schemaName = "default"
@@ -726,10 +769,28 @@ func subscriptionHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Resolve all request-level validation before hijacking the HTTP connection.
+	// Once this succeeds, every return must close the WebSocket connection.
+	telemetry.HttpRequests.Add(1)
+	conn, err := network.UpgradeToWebSocket(w, r)
+	if err != nil {
+		http.Error(w, "WebSocket Upgrade Failed", 400)
+		return
+	}
+	defer conn.Close()
+	telemetry.WebSocketConns.Add(1)
+	defer telemetry.WebSocketConns.Add(^uint64(0))
+	conn.SetDeadlines(60*time.Second, 30*time.Second, 20*time.Second)
+	pingStop := make(chan struct{})
+	defer close(pingStop)
+	conn.StartPinger(pingStop)
+	tenant := eventTenant(r)
+	broker := stream.DefaultBroker
+
 	activeSubs := make(map[string]*stream.Subscription)
 	defer func() {
 		for _, sub := range activeSubs {
-			stream.DefaultBroker.RemoveSubscription(sub)
+			broker.RemoveSubscription(sub)
 		}
 	}()
 
@@ -766,8 +827,12 @@ func subscriptionHandler(w http.ResponseWriter, r *http.Request) {
 			if subID == "" {
 				subID = "1"
 			}
+			if len(subID) > 128 || (activeSubs[subID] == nil && len(activeSubs) >= 32) {
+				_ = conn.WriteMessage(network.OpText, []byte(`{"type":"error","payload":{"message":"subscription limit reached"}}`))
+				continue
+			}
 			if existing, ok := activeSubs[subID]; ok {
-				stream.DefaultBroker.RemoveSubscription(existing)
+				broker.RemoveSubscription(existing)
 				delete(activeSubs, subID)
 			}
 
@@ -838,6 +903,7 @@ func subscriptionHandler(w http.ResponseWriter, r *http.Request) {
 			sub := stream.NewSubscription()
 			sub.ID = subID
 			sub.Conn = conn
+			sub.Tenant = tenant
 			sub.SchemaName = schemaParam
 			sub.SchemaVersion = schemaVersion
 			sub.RequestedFields = op.Selections
@@ -860,13 +926,9 @@ func subscriptionHandler(w http.ResponseWriter, r *http.Request) {
 			if sub.CorrelationID == "" {
 				sub.CorrelationID = newID()
 			}
-			if n := r.URL.Query().Get("batchSize"); n != "" {
-				fmt.Sscanf(n, "%d", &sub.BatchSize)
-			} else if codec.IsContainerFormat(targetParam) {
-				sub.BatchSize = 16
-			}
+			sub.BatchSize = batchSize
 
-			stream.DefaultBroker.AddSubscription(sub)
+			broker.AddSubscription(sub)
 			go func(s *stream.Subscription) {
 				for {
 					select {
@@ -883,7 +945,7 @@ func subscriptionHandler(w http.ResponseWriter, r *http.Request) {
 		case "complete", "stop":
 			subID, _ := msg["id"].(string)
 			if existing, ok := activeSubs[subID]; ok {
-				stream.DefaultBroker.RemoveSubscription(existing)
+				broker.RemoveSubscription(existing)
 				delete(activeSubs, subID)
 				conn.WriteMessage(network.OpText, []byte(fmt.Sprintf(`{"type":"complete","id":%q}`, subID)))
 			}
@@ -898,6 +960,13 @@ func subscriptionHandler(w http.ResponseWriter, r *http.Request) {
 }
 
 func devEventHandler(w http.ResponseWriter, r *http.Request) {
+	if os.Getenv("OMNI_TENANT_TOKENS") != "" {
+		_, admin, ok := authorizedTenant(r)
+		if !ok || !admin {
+			http.Error(w, "event injection requires administrator token", 403)
+			return
+		}
+	}
 	if r.Method != http.MethodPost {
 		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
 		return
@@ -930,14 +999,18 @@ func devEventHandler(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if sourceFormat != "" && sourceFormat != "json" {
-		body, _ := io.ReadAll(r.Body)
+		body, err := io.ReadAll(r.Body)
+		if err != nil {
+			http.Error(w, "invalid or oversized event body", 400)
+			return
+		}
 		eventType := r.URL.Query().Get("type")
 		if eventType == "" {
 			eventType = "event"
 		}
-		stream.DefaultBroker.Publish(sourceFormat, eventType, body)
+		stream.DefaultBroker.PublishEvent(stream.Event{Tenant: eventTenant(r), Type: eventType, SourceFormat: sourceFormat, Payload: body, Time: time.Now()})
 		telemetry.EventsPublished.Add(1)
-		w.Write([]byte(`{"status":"published"}`))
+		writeJSON(w, 200, map[string]string{"status": "published"})
 		return
 	}
 
@@ -959,12 +1032,7 @@ func devEventHandler(w http.ResponseWriter, r *http.Request) {
 	if len(raw) == 0 {
 		raw = []byte("{}")
 	}
-	if evt.ID != "" {
-		stream.DefaultBroker.PublishEvent(stream.Event{ID: evt.ID, Type: evt.Type, SourceFormat: fmtSrc, Payload: raw, Time: time.Now()})
-	} else {
-		stream.DefaultBroker.Publish(fmtSrc, evt.Type, raw)
-	}
+	stream.DefaultBroker.PublishEvent(stream.Event{Tenant: eventTenant(r), ID: evt.ID, Type: evt.Type, SourceFormat: fmtSrc, Payload: raw, Time: time.Now()})
 	telemetry.EventsPublished.Add(1)
-	w.WriteHeader(http.StatusOK)
-	w.Write([]byte(`{"status":"published"}`))
+	writeJSON(w, 200, map[string]string{"status": "published"})
 }

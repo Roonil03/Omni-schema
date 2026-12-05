@@ -14,6 +14,7 @@ import (
 	"omni-schema/internal/codec"
 	"omni-schema/internal/network"
 	"omni-schema/internal/registry"
+	"omni-schema/internal/telemetry"
 	"omni-schema/internal/uir"
 )
 
@@ -46,7 +47,7 @@ func (b *Broker) AddSubscription(sub *Subscription) {
 		sub.Queue = make(chan Frame, 100)
 	}
 	b.subscriptions[sub] = true
-	log.Printf("Added subscription %s schema=%s:%s format=%s delivery=%s replay=%s", sub.ID, sub.SchemaName, sub.SchemaVersion, sub.TargetFormat, DeliveryMode, ReplayMode)
+	log.Print("Added subscription")
 }
 
 func (b *Broker) RemoveSubscription(sub *Subscription) {
@@ -70,6 +71,7 @@ func (b *Broker) Publish(sourceFormat string, eventType string, rawData []byte) 
 
 type Event struct {
 	ID           string
+	Tenant       string
 	Type         string
 	SourceFormat string
 	Payload      []byte
@@ -84,6 +86,9 @@ func (b *Broker) PublishEvent(evt Event) {
 	if evt.Cursor == "" {
 		evt.Cursor = evt.ID
 	}
+	if evt.Time.IsZero() {
+		evt.Time = time.Now()
+	}
 
 	b.mu.RLock()
 	subs := make([]*Subscription, 0, len(b.subscriptions))
@@ -93,6 +98,11 @@ func (b *Broker) PublishEvent(evt Event) {
 	b.mu.RUnlock()
 
 	for _, sub := range subs {
+		// Only exact tenant matches may participate in deduplication, schema
+		// lookup, decoding, batching, or delivery. Empty is the legacy scope.
+		if sub.Tenant != evt.Tenant {
+			continue
+		}
 		select {
 		case <-sub.Closed:
 			continue
@@ -113,7 +123,8 @@ func (b *Broker) PublishEvent(evt Event) {
 		decOpts := codec.Options{Schema: sub.SourceSchema, TypeName: sub.SourceType}
 		node, err := codec.DecodePayload(srcFmt, evt.Payload, decOpts)
 		if err != nil {
-			log.Printf("decode event for sub %s: %v", sub.ID, err)
+			telemetry.ConversionFailures.Add(1)
+			log.Print("Stream event decode failed")
 			continue
 		}
 		rf, ok := sub.matchesEvent(evt.Type)
@@ -125,7 +136,8 @@ func (b *Broker) PublishEvent(evt Event) {
 			continue
 		}
 		if err != nil {
-			log.Printf("build payload for sub %s: %v", sub.ID, err)
+			telemetry.ConversionFailures.Add(1)
+			log.Print("Stream event projection or encode failed")
 			continue
 		}
 		b.enqueue(sub, frame)
@@ -155,13 +167,15 @@ func (b *Broker) enqueue(sub *Subscription, frame Frame) {
 	default:
 		select {
 		case <-sub.Queue:
-			log.Printf("Backpressure: dropped oldest event for sub %s (%s)", sub.ID, DeliveryMode)
+			telemetry.EventsDropped.Add(1)
+			log.Print("Backpressure: dropped oldest stream event")
 		default:
 		}
 		select {
 		case sub.Queue <- frame:
 		default:
-			log.Printf("Backpressure: dropped event for sub %s", sub.ID)
+			log.Print("Backpressure: dropped stream event")
+			telemetry.EventsDropped.Add(1)
 		}
 	}
 }
@@ -172,11 +186,11 @@ func schemaStillValid(sub *Subscription) bool {
 	}
 	meta, ok := registry.Default.GetVersion(sub.SchemaName, sub.SchemaVersion)
 	if !ok || meta == nil {
-		sub.Lifecycle = SchemaMissing
+		sub.setLifecycle(SchemaMissing)
 		return false
 	}
 	if meta.Deprecated {
-		sub.Lifecycle = SchemaDeprecated
+		sub.setLifecycle(SchemaDeprecated)
 	}
 	return true
 }

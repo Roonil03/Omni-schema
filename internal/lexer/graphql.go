@@ -10,16 +10,21 @@ import (
 
 // GraphQLLexer is a custom lexer/parser for GraphQL utilizing text/scanner.
 type GraphQLLexer struct {
-	scan scanner.Scanner
-	tok  rune
+	scan  scanner.Scanner
+	tok   rune
+	depth int
 }
 
 // Parse parses a GraphQL document from a string.
 func (l *GraphQLLexer) Parse(input string) (*ast.GraphQLDocument, error) {
+	if len(input) > maxSchemaBytes {
+		return nil, fmt.Errorf("schema exceeds size limit")
+	}
+	l.depth = 0
 	l.scan.Init(strings.NewReader(input))
 	l.scan.Mode = scanner.ScanIdents | scanner.ScanStrings | scanner.ScanInts | scanner.ScanFloats
 	l.scan.Whitespace = 1<<'\t' | 1<<'\n' | 1<<'\r' | 1<<' ' | 1<<','
-	
+
 	l.next() // prime the first token
 
 	doc := &ast.GraphQLDocument{}
@@ -93,6 +98,11 @@ func (l *GraphQLLexer) next() {
 }
 
 func (l *GraphQLLexer) parseTypeRef() (*ast.GraphQLTypeRef, error) {
+	l.depth++
+	defer func() { l.depth-- }()
+	if l.depth > maxSchemaDepth {
+		return nil, fmt.Errorf("schema nesting exceeds limit")
+	}
 	ref := &ast.GraphQLTypeRef{}
 	if l.scan.TokenText() == "[" {
 		ref.IsList = true
@@ -122,12 +132,12 @@ func (l *GraphQLLexer) parseTypeRef() (*ast.GraphQLTypeRef, error) {
 	return ref, nil
 }
 
-func (l *GraphQLLexer) parseFields() ([]*ast.GraphQLFieldDefinition, error) {
+func (l *GraphQLLexer) parseFields(input bool) ([]*ast.GraphQLFieldDefinition, error) {
 	if l.scan.TokenText() != "{" {
 		return nil, fmt.Errorf("expected '{'")
 	}
 	l.next() // consume '{'
-	
+
 	var fields []*ast.GraphQLFieldDefinition
 	for l.tok != scanner.EOF && l.scan.TokenText() != "}" {
 		if l.tok != scanner.Ident {
@@ -154,6 +164,16 @@ func (l *GraphQLLexer) parseFields() ([]*ast.GraphQLFieldDefinition, error) {
 			return nil, err
 		}
 		field.Type = typeRef
+		if l.scan.TokenText() == "=" {
+			if !input {
+				return nil, fmt.Errorf("defaults are not allowed on GraphQL output fields")
+			}
+			literal, err := l.parseDefaultLiteral(typeRef)
+			if err != nil {
+				return nil, err
+			}
+			field.DefaultValue = literal
+		}
 		field.Directives = l.parseDirectives()
 		fields = append(fields, field)
 	}
@@ -191,7 +211,7 @@ func (l *GraphQLLexer) parseTypeDefinition() (*ast.GraphQLTypeDefinition, error)
 		}
 	}
 
-	fields, err := l.parseFields()
+	fields, err := l.parseFields(false)
 	if err != nil {
 		return nil, err
 	}
@@ -208,7 +228,7 @@ func (l *GraphQLLexer) parseInterfaceDefinition() (*ast.GraphQLInterfaceDefiniti
 	def := &ast.GraphQLInterfaceDefinition{Name: l.scan.TokenText()}
 	l.next() // consume interface name
 
-	fields, err := l.parseFields()
+	fields, err := l.parseFields(false)
 	if err != nil {
 		return nil, err
 	}
@@ -225,7 +245,7 @@ func (l *GraphQLLexer) parseInputDefinition() (*ast.GraphQLInputDefinition, erro
 	def := &ast.GraphQLInputDefinition{Name: l.scan.TokenText()}
 	l.next() // consume input name
 
-	fields, err := l.parseFields()
+	fields, err := l.parseFields(true)
 	if err != nil {
 		return nil, err
 	}
@@ -292,7 +312,7 @@ func (l *GraphQLLexer) parseUnionDefinition() (*ast.GraphQLUnionDefinition, erro
 func (l *GraphQLLexer) parseOperationDefinition(opType string) (*ast.GraphQLOperation, error) {
 	l.next() // consume 'query', 'mutation', or 'subscription'
 	op := &ast.GraphQLOperation{OperationType: opType}
-	
+
 	if l.tok == scanner.Ident {
 		op.Name = l.scan.TokenText()
 		l.next()
@@ -331,14 +351,37 @@ func (l *GraphQLLexer) parseArgumentDefs() ([]*ast.GraphQLArgumentDefinition, er
 		}
 		a.Type = tr
 		if l.scan.TokenText() == "=" {
-			l.next()
-			a.DefaultValue = l.scan.TokenText()
-			l.next()
+			literal, err := l.parseDefaultLiteral(tr)
+			if err != nil {
+				return nil, err
+			}
+			a.DefaultValue = literal
 		}
 		args = append(args, a)
 	}
 	l.next()
 	return args, nil
+}
+
+// Preserve exactly the supported scalar GraphQL literal, including its lexical
+// form and explicit null. Composite defaults are outside this parser's subset
+// and must fail closed rather than disappear from registry compatibility checks.
+func (l *GraphQLLexer) parseDefaultLiteral(typ *ast.GraphQLTypeRef) (string, error) {
+	l.next() // consume '='
+	sign := ""
+	if l.scan.TokenText() == "-" {
+		sign = "-"
+		l.next()
+	}
+	if l.tok != scanner.Int && l.tok != scanner.Float && (sign != "" || (l.tok != scanner.Ident && l.tok != scanner.String)) {
+		return "", fmt.Errorf("unsupported GraphQL default literal: expected scalar value")
+	}
+	literal := sign + l.scan.TokenText()
+	if literal == "null" && typ != nil && typ.IsNonNull {
+		return "", fmt.Errorf("null default is not permitted for a non-null GraphQL input")
+	}
+	l.next()
+	return literal, nil
 }
 
 func (l *GraphQLLexer) parseDirectives() []ast.GraphQLDirective {
@@ -409,6 +452,11 @@ func (l *GraphQLLexer) parseSchemaDefinition() (*ast.GraphQLSchemaDefinition, er
 }
 
 func (l *GraphQLLexer) parseSelectionSet() ([]ast.GraphQLSelection, error) {
+	l.depth++
+	defer func() { l.depth-- }()
+	if l.depth > maxSchemaDepth {
+		return nil, fmt.Errorf("schema nesting exceeds limit")
+	}
 	var selections []ast.GraphQLSelection
 	l.next()
 

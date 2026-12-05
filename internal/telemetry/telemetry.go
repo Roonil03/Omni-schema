@@ -16,6 +16,10 @@ var (
 	EventsPublished    atomic.Uint64
 	EventsDropped      atomic.Uint64
 	ConversionFailures atomic.Uint64
+	RegistryErrors     atomic.Uint64
+	RequestCount       atomic.Uint64
+	ClientErrors       atomic.Uint64
+	ServerErrors       atomic.Uint64
 
 	Logger *slog.Logger
 )
@@ -32,7 +36,19 @@ var (
 	convertLat histogram
 	encodeLat  histogram
 	streamLat  histogram
+	httpLat    histogram
 )
+
+func RecordHTTP(status int, duration time.Duration) {
+	RequestCount.Add(1)
+	if status >= 400 && status < 500 {
+		ClientErrors.Add(1)
+	}
+	if status >= 500 {
+		ServerErrors.Add(1)
+	}
+	observe(&httpLat, duration)
+}
 
 func init() {
 	opts := &slog.HandlerOptions{Level: slog.LevelInfo}
@@ -40,7 +56,7 @@ func init() {
 	slog.SetDefault(Logger)
 }
 
-func ObserveParse(d time.Duration)    { observe(&parseLat, d) }
+func ObserveParse(d time.Duration)   { observe(&parseLat, d) }
 func ObserveConvert(d time.Duration) { observe(&convertLat, d) }
 func ObserveEncode(d time.Duration)  { observe(&encodeLat, d) }
 func ObserveStream(d time.Duration)  { observe(&streamLat, d) }
@@ -104,11 +120,16 @@ func GetMetricsSnapshot() map[string]any {
 		"events_published_total":    EventsPublished.Load(),
 		"events_dropped_total":      EventsDropped.Load(),
 		"conversion_failures_total": ConversionFailures.Load(),
+		"requests_observed_total":   RequestCount.Load(),
+		"client_errors_total":       ClientErrors.Load(),
+		"server_errors_total":       ServerErrors.Load(),
+		"registry_errors_total":     RegistryErrors.Load(),
 		"latency_ms": map[string]any{
-			"parse":    snapshotHist(&parseLat),
-			"convert":  snapshotHist(&convertLat),
-			"encode":   snapshotHist(&encodeLat),
-			"stream":   snapshotHist(&streamLat),
+			"parse":   snapshotHist(&parseLat),
+			"convert": snapshotHist(&convertLat),
+			"encode":  snapshotHist(&encodeLat),
+			"stream":  snapshotHist(&streamLat),
+			"http":    snapshotHist(&httpLat),
 		},
 	}
 }

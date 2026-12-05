@@ -1,0 +1,14 @@
+# Include only inputs required by the Go compilation stages. In particular,
+# keep git metadata, local caches, registry data and credentials out of the
+# build context.
+*
+!go.mod
+!go.sum
+!cmd/
+!cmd/**
+!internal/
+!internal/**
+!Docker/
+Docker/*
+!Docker/healthcheck/
+!Docker/healthcheck/**

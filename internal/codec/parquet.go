@@ -130,6 +130,9 @@ func ParseParquet(data []byte) (*uir.Node, error) {
 }
 
 func ParseParquetWithOptions(data []byte, opts Options) (*uir.Node, error) {
+	if len(data) > maxColumnarOutputBytes {
+		return nil, errBinaryDecodeLimit
+	}
 	if len(data) < 12 {
 		return nil, fmt.Errorf("file too small to be parquet")
 	}
@@ -137,7 +140,7 @@ func ParseParquetWithOptions(data []byte, opts Options) (*uir.Node, error) {
 		return nil, fmt.Errorf("invalid parquet magic bytes")
 	}
 	metaLen := binary.LittleEndian.Uint32(data[len(data)-8 : len(data)-4])
-	if int(metaLen)+8 > len(data) {
+	if uint64(metaLen)+12 > uint64(len(data)) {
 		return nil, fmt.Errorf("invalid parquet footer length")
 	}
 	meta := data[len(data)-8-int(metaLen) : len(data)-8]
@@ -154,6 +157,9 @@ func ParseParquetWithOptions(data []byte, opts Options) (*uir.Node, error) {
 	off += 4
 	numCols := binary.LittleEndian.Uint32(meta[off:])
 	off += 4
+	if numRows > maxColumnarRows || numCols > maxColumnarFields || uint64(numRows)*uint64(numCols) > maxColumnarCells || uint64(numCols)*23 > uint64(len(meta)-off) {
+		return nil, errBinaryDecodeLimit
+	}
 
 	type colMeta struct {
 		name   string
@@ -163,6 +169,9 @@ func ParseParquetWithOptions(data []byte, opts Options) (*uir.Node, error) {
 		nvals  uint32
 	}
 	cols := make([]colMeta, 0, numCols)
+	seen := map[string]bool{}
+	nextOffset := uint64(4)
+	metaStart := uint64(len(data) - 8 - int(metaLen))
 	for i := uint32(0); i < numCols; i++ {
 		if off+2 > len(meta) {
 			return nil, fmt.Errorf("truncated column name")
@@ -173,6 +182,10 @@ func ParseParquetWithOptions(data []byte, opts Options) (*uir.Node, error) {
 			return nil, fmt.Errorf("truncated column metadata")
 		}
 		name := string(meta[off : off+nlen])
+		if seen[name] {
+			return nil, fmt.Errorf("duplicate parquet column")
+		}
+		seen[name] = true
 		off += nlen
 		pt := meta[off]
 		off++
@@ -182,7 +195,14 @@ func ParseParquetWithOptions(data []byte, opts Options) (*uir.Node, error) {
 		off += 8
 		nv := binary.LittleEndian.Uint32(meta[off:])
 		off += 4
+		if pt > parquetByteArray || nv != numRows || coff != nextOffset || coff > metaStart || clen > metaStart-coff {
+			return nil, fmt.Errorf("invalid parquet column metadata")
+		}
+		nextOffset = coff + clen
 		cols = append(cols, colMeta{name, pt, coff, clen, nv})
+	}
+	if off != len(meta) || nextOffset != metaStart {
+		return nil, fmt.Errorf("invalid parquet column or footer extent")
 	}
 
 	colValues := make([][]any, len(cols))
@@ -200,7 +220,10 @@ func ParseParquetWithOptions(data []byte, opts Options) (*uir.Node, error) {
 		if enc != parquetEncPlain {
 			return nil, fmt.Errorf("unsupported encoding in %s", c.name)
 		}
-		payload := chunk[10 : 10+usize]
+		if uint64(usize) != uint64(len(chunk)-10) || nvals != c.nvals {
+			return nil, fmt.Errorf("invalid parquet page size or value count")
+		}
+		payload := chunk[10:]
 		vals, err := readPlain(payload, c.ptype, int(nvals))
 		if err != nil {
 			return nil, err
@@ -326,6 +349,16 @@ func writePlain(buf *bytes.Buffer, ptype byte, v any, remaining *int) error {
 }
 
 func readPlain(payload []byte, ptype byte, n int) ([]any, error) {
+	minBytes := 1
+	switch ptype {
+	case parquetInt32, parquetFloat, parquetByteArray:
+		minBytes = 4
+	case parquetInt64, parquetDouble:
+		minBytes = 8
+	}
+	if n < 0 || n > len(payload)/minBytes {
+		return nil, fmt.Errorf("invalid parquet value count")
+	}
 	out := make([]any, 0, n)
 	off := 0
 	for i := 0; i < n; i++ {
@@ -366,12 +399,15 @@ func readPlain(payload []byte, ptype byte, n int) ([]any, error) {
 			}
 			l := int(binary.LittleEndian.Uint32(payload[off:]))
 			off += 4
-			if off+l > len(payload) {
+			if l < 0 || l > len(payload)-off {
 				return nil, fmt.Errorf("eof bytes")
 			}
 			out = append(out, string(payload[off:off+l]))
 			off += l
 		}
+	}
+	if off != len(payload) {
+		return nil, fmt.Errorf("trailing parquet page bytes")
 	}
 	return out, nil
 }

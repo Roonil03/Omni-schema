@@ -3,9 +3,13 @@ package codec
 import (
 	"bytes"
 	"encoding/binary"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"math"
+	"sort"
+	"strings"
+	"unicode/utf8"
 
 	"omni-schema/internal/uir"
 )
@@ -20,7 +24,19 @@ func GenerateAvro(n *uir.Node) ([]byte, error) {
 
 func GenerateAvroWithOptions(n *uir.Node, opts Options) ([]byte, error) {
 	records := parquetRows(n)
-	schemaJSON := avroSchemaJSON(opts.TypeSchema(), records)
+	typeSchema := requireType(opts, nil)
+	schemaJSON := avroSchemaJSON(typeSchema, records)
+	var rawSchema any
+	if err := json.Unmarshal([]byte(schemaJSON), &rawSchema); err != nil {
+		return nil, err
+	}
+	fields, err := parseAvroFields(rawSchema)
+	if err != nil {
+		return nil, err
+	}
+	if len(records) > maxBinaryDecodeNodes || (len(fields)+1)*len(records) > maxBinaryDecodeNodes {
+		return nil, errBinaryDecodeLimit
+	}
 	syncMarker := []byte("omni-schema-sync") // 16 bytes
 
 	var buf bytes.Buffer
@@ -33,9 +49,15 @@ func GenerateAvroWithOptions(n *uir.Node, opts Options) ([]byte, error) {
 
 	var block bytes.Buffer
 	for _, rec := range records {
-		if err := encodeAvroRecord(&block, rec, opts.TypeSchema()); err != nil {
+		if err := encodeAvroRecord(&block, rec, fields); err != nil {
 			return nil, err
 		}
+		if block.Len() > maxBinaryDecodeBytes {
+			return nil, errBinaryDecodeLimit
+		}
+	}
+	if len(records) == 0 {
+		return buf.Bytes(), nil
 	}
 	writeAvroLong(&buf, int64(len(records)))
 	writeAvroLong(&buf, int64(block.Len()))
@@ -49,6 +71,9 @@ func ParseAvro(data []byte) (*uir.Node, error) {
 }
 
 func ParseAvroWithOptions(data []byte, opts Options) (*uir.Node, error) {
+	if len(data) > maxBinaryDecodeBytes {
+		return nil, errBinaryDecodeLimit
+	}
 	if len(data) < 4 || string(data[:4]) != "Obj\x01" {
 		return nil, fmt.Errorf("invalid Avro magic bytes")
 	}
@@ -63,16 +88,21 @@ func ParseAvroWithOptions(data []byte, opts Options) (*uir.Node, error) {
 	sync := rest[:16]
 	rest = rest[16:]
 
-	var schema any
-	if s, ok := meta["avro.schema"]; ok {
-		_ = json.Unmarshal(s, &schema)
+	if c := string(meta["avro.codec"]); c != "" && c != "null" {
+		return nil, fmt.Errorf("unsupported Avro codec %q", c)
 	}
+	var schema any
+	if err := json.Unmarshal(meta["avro.schema"], &schema); err != nil {
+		return nil, fmt.Errorf("invalid avro.schema: %w", err)
+	}
+	fields, err := parseAvroFields(schema)
+	if err != nil {
+		return nil, err
+	}
+	budget := newBinaryDecodeBudget()
 
 	root := uir.NewNode(uir.TypeArray, "Root", nil)
 	for len(rest) > 0 {
-		if len(rest) >= 16 && bytes.Equal(rest, sync) {
-			break
-		}
 		count, n, err := readAvroLong(rest)
 		if err != nil {
 			return nil, err
@@ -83,17 +113,19 @@ func ParseAvroWithOptions(data []byte, opts Options) (*uir.Node, error) {
 			return nil, err
 		}
 		rest = rest[n:]
-		if count < 0 {
-			count = -count
-			// skip long-form block size already read as size
+		if count <= 0 || count > int64(maxBinaryDecodeNodes) || count > int64(budget.nodes)/(int64(len(fields))+1) {
+			return nil, fmt.Errorf("invalid or excessive avro block count")
 		}
-		if int(size) > len(rest) {
+		if err := budget.visit(0, int(count)*(len(fields)+1)); err != nil {
+			return nil, err
+		}
+		if size < 0 || size > int64(len(rest)) {
 			return nil, fmt.Errorf("truncated avro block")
 		}
 		block := rest[:size]
 		rest = rest[size:]
 		for i := int64(0); i < count; i++ {
-			rec, rem, err := decodeAvroValue(block, schema, opts.TypeSchema())
+			rec, rem, err := decodeAvroValue(block, fields)
 			if err != nil {
 				return nil, err
 			}
@@ -102,13 +134,19 @@ func ParseAvroWithOptions(data []byte, opts Options) (*uir.Node, error) {
 				root.AddChild(rec)
 			}
 		}
+		if len(block) != 0 {
+			return nil, fmt.Errorf("avro block contains trailing record bytes")
+		}
 		if len(rest) < 16 || !bytes.Equal(rest[:16], sync) {
 			return nil, fmt.Errorf("missing avro sync marker")
 		}
 		rest = rest[16:]
 	}
 	if len(root.Children) == 1 {
-		return root.Children[0], nil
+		root = root.Children[0]
+	}
+	if len(meta) > 2 || len(meta) > 1 && meta["avro.codec"] == nil {
+		root.SetAnnotation("avro_custom_metadata", "true")
 	}
 	return root, nil
 }
@@ -130,13 +168,18 @@ func avroSchemaFromUIR(n *uir.Node) map[string]any {
 		src = n.Children[0]
 	}
 	for _, c := range src.Children {
-		fields = append(fields, map[string]any{
-			"name": c.Key,
+		wireName := avroWireName(c.Key)
+		field := map[string]any{
+			"name": wireName,
 			"type": []any{"null", avroTypeName(c)},
-		})
+		}
+		if wireName != c.Key {
+			field["omni.original_name"] = c.Key
+		}
+		fields = append(fields, field)
 	}
 	name := n.Key
-	if name == "" || name == "Root" {
+	if !validAvroName(name) {
 		name = "Root"
 	}
 	return map[string]any{"type": "record", "name": name, "fields": fields}
@@ -146,9 +189,9 @@ func avroTypeName(n *uir.Node) string {
 	switch n.Type {
 	case uir.TypeBoolean:
 		return "boolean"
-	case uir.TypeInt32, uir.TypeUInt32, uir.TypeSInt32:
+	case uir.TypeInt32, uir.TypeSInt32, uir.TypeSFixed32:
 		return "int"
-	case uir.TypeInt64, uir.TypeUInt64, uir.TypeSInt64:
+	case uir.TypeInt64, uir.TypeUInt64, uir.TypeSInt64, uir.TypeSFixed64, uir.TypeUInt32, uir.TypeFixed32, uir.TypeFixed64:
 		return "long"
 	case uir.TypeFloat32:
 		return "float"
@@ -161,22 +204,113 @@ func avroTypeName(n *uir.Node) string {
 	}
 }
 
-func encodeAvroRecord(buf *bytes.Buffer, rec *uir.Node, schema *uir.Node) error {
-	fields := rec.Children
-	if schema != nil && len(schema.Children) > 0 {
-		fields = schema.Children
+type avroField struct {
+	name    string
+	key     string
+	types   []string
+	union   bool
+	logical string
+}
+
+func parseAvroFields(schema any) ([]avroField, error) {
+	m, ok := schema.(map[string]any)
+	if !ok || m["type"] != "record" {
+		return nil, fmt.Errorf("avro: only flat record schemas are supported")
+	}
+	fields, ok := m["fields"].([]any)
+	if !ok || len(fields) > maxBinaryDecodeNodes {
+		return nil, fmt.Errorf("invalid avro fields")
+	}
+	out := make([]avroField, 0, len(fields))
+	seen := map[string]bool{}
+	for _, raw := range fields {
+		f, ok := raw.(map[string]any)
+		if !ok {
+			return nil, fmt.Errorf("invalid avro field")
+		}
+		name, ok := f["name"].(string)
+		if !ok || !validAvroName(name) || seen[name] {
+			return nil, fmt.Errorf("invalid or duplicate avro field name %q", name)
+		}
+		seen[name] = true
+		entry := avroField{name: name, key: name}
+		if key, ok := f["omni.original_name"].(string); ok && avroWireName(key) == name {
+			entry.key = key
+		}
+		branches, union := f["type"].([]any)
+		entry.union = union
+		if !union {
+			branches = []any{f["type"]}
+		}
+		if len(branches) == 0 || len(branches) > 8 {
+			return nil, fmt.Errorf("invalid avro union")
+		}
+		kinds := map[string]bool{}
+		for _, b := range branches {
+			if obj, ok := b.(map[string]any); ok {
+				entry.logical, _ = obj["logicalType"].(string)
+				b = obj["type"]
+			}
+			t, ok := b.(string)
+			if !ok {
+				return nil, fmt.Errorf("unsupported avro field %q", name)
+			}
+			switch t {
+			case "null", "boolean", "int", "long", "float", "double", "string", "bytes":
+			default:
+				return nil, fmt.Errorf("unsupported avro type %q", t)
+			}
+			if kinds[t] {
+				return nil, fmt.Errorf("duplicate avro union branch")
+			}
+			kinds[t] = true
+			entry.types = append(entry.types, t)
+		}
+		out = append(out, entry)
+	}
+	return out, nil
+}
+
+func validAvroName(s string) bool {
+	for i, b := range []byte(s) {
+		if !(b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b == '_' || i > 0 && b >= '0' && b <= '9') {
+			return false
+		}
+	}
+	return len(s) > 0
+}
+
+func avroWireName(s string) string {
+	const prefix = "_omni_"
+	if validAvroName(s) && !strings.HasPrefix(s, prefix) {
+		return s
+	}
+	return prefix + hex.EncodeToString([]byte(s))
+}
+
+func encodeAvroRecord(buf *bytes.Buffer, rec *uir.Node, fields []avroField) error {
+	if rec.Type != uir.TypeMap {
+		return fmt.Errorf("avro requires flat object records")
 	}
 	index := map[string]*uir.Node{}
 	for _, c := range rec.Children {
 		index[c.Key] = c
 	}
 	for _, f := range fields {
-		child := index[f.Key]
+		child := index[f.key]
 		if child == nil || child.Type == uir.TypeNull || child.Presence == uir.PresenceMissing {
-			writeAvroLong(buf, 0) // union index 0 = null
+			if f.types[0] != "null" {
+				return fmt.Errorf("avro field %q does not accept null", f.name)
+			}
+			if f.union {
+				writeAvroLong(buf, 0)
+			}
 			continue
 		}
-		writeAvroLong(buf, 1) // union index 1 = value
+		if len(f.types) != 2 || avroTypeName(child) != f.types[1] || child.Type == uir.TypeMap || child.Type == uir.TypeArray {
+			return fmt.Errorf("avro field %q has unsupported or inconsistent type", f.name)
+		}
+		writeAvroLong(buf, 1)
 		if err := encodeAvroScalar(buf, child); err != nil {
 			return err
 		}
@@ -193,7 +327,10 @@ func encodeAvroScalar(buf *bytes.Buffer, n *uir.Node) error {
 		} else {
 			buf.WriteByte(0)
 		}
-	case uir.TypeInt32, uir.TypeInt64, uir.TypeSInt32, uir.TypeSInt64, uir.TypeUInt32, uir.TypeUInt64:
+	case uir.TypeInt32, uir.TypeInt64, uir.TypeSInt32, uir.TypeSInt64, uir.TypeUInt32, uir.TypeUInt64, uir.TypeFixed32, uir.TypeFixed64, uir.TypeSFixed32, uir.TypeSFixed64:
+		if v, ok := n.Value.(uint64); ok && v > math.MaxInt64 {
+			return fmt.Errorf("avro unsigned value exceeds signed long range")
+		}
 		writeAvroLong(buf, asInt64(n.Value))
 	case uir.TypeFloat64:
 		f, _ := n.Value.(float64)
@@ -217,67 +354,36 @@ func encodeAvroScalar(buf *bytes.Buffer, n *uir.Node) error {
 	return nil
 }
 
-func decodeAvroValue(data []byte, schema any, typeSchema *uir.Node) (*uir.Node, []byte, error) {
+func decodeAvroValue(data []byte, fields []avroField) (*uir.Node, []byte, error) {
 	rec := uir.NewNode(uir.TypeMap, "Root", nil)
-	fields := []map[string]any{}
-	if m, ok := schema.(map[string]any); ok {
-		if fl, ok := m["fields"].([]any); ok {
-			for _, f := range fl {
-				if fm, ok := f.(map[string]any); ok {
-					fields = append(fields, fm)
-				}
-			}
-		}
-	}
-	if len(fields) == 0 && typeSchema != nil {
-		for _, c := range typeSchema.Children {
-			fields = append(fields, map[string]any{"name": c.Key, "type": []any{"null", avroTypeName(c)}})
-		}
-	}
 	if len(fields) == 0 {
 		return rec, data, nil
 	}
 	for _, f := range fields {
-		name, _ := f["name"].(string)
-		idx, n, err := readAvroLong(data)
-		if err != nil {
-			return nil, data, err
+		idx := int64(0)
+		if f.union {
+			var n int
+			var err error
+			idx, n, err = readAvroLong(data)
+			if err != nil {
+				return nil, data, err
+			}
+			data = data[n:]
 		}
-		data = data[n:]
-		if idx == 0 {
-			rec.AddChild(uir.NewNode(uir.TypeNull, name, nil))
-			continue
+		if idx < 0 || idx >= int64(len(f.types)) {
+			return nil, data, fmt.Errorf("invalid avro union branch")
 		}
-		typ := avroUnionBranch(f["type"], int(idx))
-		node, rest, err := decodeAvroScalar(name, typ, data)
+		node, rest, err := decodeAvroScalar(f.key, f.types[idx], data)
 		if err != nil {
 			return nil, data, err
 		}
 		data = rest
+		if f.logical != "" {
+			node.SetAnnotation("avro_logical_type", f.logical)
+		}
 		rec.AddChild(node)
 	}
 	return rec, data, nil
-}
-
-func avroUnionBranch(t any, idx int) string {
-	if arr, ok := t.([]any); ok {
-		if idx >= 0 && idx < len(arr) {
-			if s, ok := arr[idx].(string); ok {
-				return s
-			}
-		}
-		if idx < len(arr) {
-			if m, ok := arr[idx].(map[string]any); ok {
-				if s, ok := m["type"].(string); ok {
-					return s
-				}
-			}
-		}
-	}
-	if s, ok := t.(string); ok {
-		return s
-	}
-	return "string"
 }
 
 func decodeAvroScalar(name, typ string, data []byte) (*uir.Node, []byte, error) {
@@ -288,11 +394,17 @@ func decodeAvroScalar(name, typ string, data []byte) (*uir.Node, []byte, error) 
 		if len(data) < 1 {
 			return nil, data, fmt.Errorf("eof avro bool")
 		}
+		if data[0] > 1 {
+			return nil, data, fmt.Errorf("invalid avro boolean")
+		}
 		return uir.NewNode(uir.TypeBoolean, name, data[0] != 0), data[1:], nil
 	case "int":
 		v, n, err := readAvroLong(data)
 		if err != nil {
 			return nil, data, err
+		}
+		if v < math.MinInt32 || v > math.MaxInt32 {
+			return nil, data, fmt.Errorf("avro int overflow")
 		}
 		return uir.NewNode(uir.TypeInt32, name, int32(v)), data[n:], nil
 	case "long":
@@ -325,13 +437,22 @@ func decodeAvroScalar(name, typ string, data []byte) (*uir.Node, []byte, error) 
 		if err != nil {
 			return nil, data, err
 		}
+		if !utf8.Valid(b) {
+			return nil, data, fmt.Errorf("invalid avro UTF-8 string")
+		}
 		return uir.NewNode(uir.TypeString, name, string(b)), rest, nil
 	}
 }
 
 func writeAvroMap(buf *bytes.Buffer, m map[string][]byte) {
 	writeAvroLong(buf, int64(len(m)))
-	for k, v := range m {
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for _, k := range keys {
+		v := m[k]
 		writeAvroBytes(buf, []byte(k))
 		writeAvroBytes(buf, v)
 	}
@@ -350,12 +471,21 @@ func readAvroMap(data []byte) (map[string][]byte, []byte, error) {
 			return out, data, nil
 		}
 		if n < 0 {
+			if n == math.MinInt64 {
+				return nil, data, fmt.Errorf("invalid avro metadata count")
+			}
 			n = -n
-			_, s2, err := readAvroLong(data)
+			blockSize, s2, err := readAvroLong(data)
 			if err != nil {
 				return nil, data, err
 			}
 			data = data[s2:]
+			if blockSize < 0 || blockSize > int64(len(data)) {
+				return nil, data, fmt.Errorf("invalid avro metadata size")
+			}
+		}
+		if n > 4096 || int64(len(out))+n > 4096 {
+			return nil, data, errBinaryDecodeLimit
 		}
 		for i := int64(0); i < n; i++ {
 			k, rest, err := readAvroBytes(data)
@@ -365,6 +495,9 @@ func readAvroMap(data []byte) (map[string][]byte, []byte, error) {
 			v, rest, err := readAvroBytes(rest)
 			if err != nil {
 				return nil, data, err
+			}
+			if _, exists := out[string(k)]; exists {
+				return nil, data, fmt.Errorf("duplicate avro metadata key")
 			}
 			out[string(k)] = v
 			data = rest
@@ -381,6 +514,9 @@ func readAvroLong(data []byte) (int64, int, error) {
 	var v uint64
 	var shift uint
 	for i, b := range data {
+		if i == 9 && b > 1 || i > 9 {
+			return 0, 0, fmt.Errorf("avro long overflow")
+		}
 		v |= uint64(b&0x7f) << shift
 		if b < 0x80 {
 			u := v
@@ -405,7 +541,7 @@ func readAvroBytes(data []byte) ([]byte, []byte, error) {
 		return nil, data, err
 	}
 	data = data[size:]
-	if n < 0 || int(n) > len(data) {
+	if n < 0 || n > int64(len(data)) {
 		return nil, data, fmt.Errorf("eof avro bytes")
 	}
 	return append([]byte(nil), data[:n]...), data[n:], nil

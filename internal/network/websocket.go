@@ -48,6 +48,7 @@ const (
 )
 
 const MaxMessageSize = 5 << 20 // 5 MB limit per message
+const MaxMessageFragments = 16384
 
 const (
 	DefaultReadDeadline  = 60 * time.Second
@@ -261,6 +262,7 @@ func (c *Conn) ReadMessage() (Opcode, []byte, error) {
 		messageOpcode Opcode // The opcode from the first frame of the current message.
 		messageBuf    []byte // Accumulation buffer for fragmented payloads.
 		assembling    bool   // True when we are mid-fragmentation.
+		fragments     int
 	)
 
 	for {
@@ -311,6 +313,9 @@ func (c *Conn) ReadMessage() (Opcode, []byte, error) {
 				return 0, nil, err
 			}
 			payloadLen = uint64(binary.BigEndian.Uint16(ext))
+			if payloadLen < 126 {
+				return 0, nil, c.failProtocol("non-minimal frame length")
+			}
 		} else if payloadLen7 == 127 {
 			c.applyReadDeadline()
 			ext := make([]byte, 8)
@@ -318,6 +323,9 @@ func (c *Conn) ReadMessage() (Opcode, []byte, error) {
 				return 0, nil, err
 			}
 			payloadLen = binary.BigEndian.Uint64(ext)
+			if payloadLen <= 65535 {
+				return 0, nil, c.failProtocol("non-minimal frame length")
+			}
 			// Highest bit of 64-bit length must be 0 (RFC 6455 §5.2).
 			if ext[0]&0x80 != 0 {
 				return 0, nil, c.failProtocol("invalid 64-bit payload length")
@@ -340,8 +348,14 @@ func (c *Conn) ReadMessage() (Opcode, []byte, error) {
 		if payloadLen > MaxMessageSize {
 			return 0, nil, c.failClose(CloseMessageTooBig, "message too big", errors.New("websocket message exceeds max size"))
 		}
-		if assembling && uint64(len(messageBuf))+payloadLen > MaxMessageSize {
+		if assembling && !isControlOpcode(opcode) && uint64(len(messageBuf))+payloadLen > MaxMessageSize {
 			return 0, nil, c.failClose(CloseMessageTooBig, "message too big", errors.New("websocket assembled message exceeds max size"))
+		}
+		if assembling && !isControlOpcode(opcode) {
+			fragments++
+			if fragments > MaxMessageFragments {
+				return 0, nil, c.failClose(CloseMessageTooBig, "too many fragments", errors.New("websocket message exceeds fragment limit"))
+			}
 		}
 
 		c.applyReadDeadline()
@@ -384,6 +398,7 @@ func (c *Conn) ReadMessage() (Opcode, []byte, error) {
 			messageOpcode = opcode
 			messageBuf = append(messageBuf[:0], payload...)
 			assembling = true
+			fragments = 1
 		} else {
 			// Per RFC 6455 §5.4, continuation frames must have opcode 0x0
 			// and the final fragment has FIN=1.

@@ -1,5 +1,7 @@
 package uir
 
+import "encoding/json"
+
 // Presence distinguishes missing vs explicit-null vs present values.
 type Presence int
 
@@ -66,13 +68,30 @@ func (k ConversionKind) String() string {
 
 // ConversionReport is attached to projection/morph results.
 type ConversionReport struct {
-	Kind     ConversionKind
-	Notes    []string
-	Lossy    bool
-	Fields   []string
+	Kind    ConversionKind    `json:"kind"`
+	Notes   []string          `json:"notes,omitempty"`
+	Lossy   bool              `json:"lossy"`
+	Fields  []string          `json:"fields,omitempty"`
+	Entries []ConversionEntry `json:"entries"`
+	Omitted int               `json:"omitted,omitempty"`
 }
 
+type ConversionEntry struct {
+	Path     string         `json:"path"`
+	Kind     ConversionKind `json:"kind"`
+	Category string         `json:"category"`
+	Detail   string         `json:"detail"`
+}
+
+func (k ConversionKind) MarshalJSON() ([]byte, error) { return json.Marshal(k.String()) }
+
+const maxReportEntries = 1024
+
 func (r *ConversionReport) Add(kind ConversionKind, field, note string) {
+	r.AddEntry(kind, field, "coercion", note)
+}
+
+func (r *ConversionReport) AddEntry(kind ConversionKind, field, category, note string) {
 	if r == nil {
 		return
 	}
@@ -82,6 +101,14 @@ func (r *ConversionReport) Add(kind ConversionKind, field, note string) {
 	if kind == ConversionLossy || kind == ConversionUnsupported {
 		r.Lossy = true
 	}
+	if kind == ConversionLossless && note == "" {
+		return
+	}
+	if len(r.Entries) >= maxReportEntries {
+		r.Omitted++
+		return
+	}
+	r.Entries = append(r.Entries, ConversionEntry{field, kind, category, note})
 	if field != "" {
 		r.Fields = append(r.Fields, field)
 	}
