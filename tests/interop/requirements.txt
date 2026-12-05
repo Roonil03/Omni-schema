@@ -1,0 +1,5 @@
+protobuf==5.29.5
+fastavro==1.10.0
+pyarrow==19.0.1
+h5py==3.13.0
+numpy==2.2.4

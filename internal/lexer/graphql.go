@@ -10,16 +10,21 @@ import (
 
 // GraphQLLexer is a custom lexer/parser for GraphQL utilizing text/scanner.
 type GraphQLLexer struct {
-	scan scanner.Scanner
-	tok  rune
+	scan  scanner.Scanner
+	tok   rune
+	depth int
 }
 
 // Parse parses a GraphQL document from a string.
 func (l *GraphQLLexer) Parse(input string) (*ast.GraphQLDocument, error) {
+	if len(input) > maxSchemaBytes {
+		return nil, fmt.Errorf("schema exceeds size limit")
+	}
+	l.depth = 0
 	l.scan.Init(strings.NewReader(input))
 	l.scan.Mode = scanner.ScanIdents | scanner.ScanStrings | scanner.ScanInts | scanner.ScanFloats
 	l.scan.Whitespace = 1<<'\t' | 1<<'\n' | 1<<'\r' | 1<<' ' | 1<<','
-	
+
 	l.next() // prime the first token
 
 	doc := &ast.GraphQLDocument{}
@@ -93,6 +98,11 @@ func (l *GraphQLLexer) next() {
 }
 
 func (l *GraphQLLexer) parseTypeRef() (*ast.GraphQLTypeRef, error) {
+	l.depth++
+	defer func() { l.depth-- }()
+	if l.depth > maxSchemaDepth {
+		return nil, fmt.Errorf("schema nesting exceeds limit")
+	}
 	ref := &ast.GraphQLTypeRef{}
 	if l.scan.TokenText() == "[" {
 		ref.IsList = true
@@ -127,7 +137,7 @@ func (l *GraphQLLexer) parseFields() ([]*ast.GraphQLFieldDefinition, error) {
 		return nil, fmt.Errorf("expected '{'")
 	}
 	l.next() // consume '{'
-	
+
 	var fields []*ast.GraphQLFieldDefinition
 	for l.tok != scanner.EOF && l.scan.TokenText() != "}" {
 		if l.tok != scanner.Ident {
@@ -292,7 +302,7 @@ func (l *GraphQLLexer) parseUnionDefinition() (*ast.GraphQLUnionDefinition, erro
 func (l *GraphQLLexer) parseOperationDefinition(opType string) (*ast.GraphQLOperation, error) {
 	l.next() // consume 'query', 'mutation', or 'subscription'
 	op := &ast.GraphQLOperation{OperationType: opType}
-	
+
 	if l.tok == scanner.Ident {
 		op.Name = l.scan.TokenText()
 		l.next()
@@ -409,6 +419,11 @@ func (l *GraphQLLexer) parseSchemaDefinition() (*ast.GraphQLSchemaDefinition, er
 }
 
 func (l *GraphQLLexer) parseSelectionSet() ([]ast.GraphQLSelection, error) {
+	l.depth++
+	defer func() { l.depth-- }()
+	if l.depth > maxSchemaDepth {
+		return nil, fmt.Errorf("schema nesting exceeds limit")
+	}
 	var selections []ast.GraphQLSelection
 	l.next()
 

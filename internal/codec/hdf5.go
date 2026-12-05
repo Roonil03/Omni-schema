@@ -101,6 +101,9 @@ func ParseHDF5(data []byte) (*uir.Node, error) {
 }
 
 func ParseHDF5WithOptions(data []byte, _ Options) (*uir.Node, error) {
+	if len(data) > maxColumnarOutputBytes {
+		return nil, errBinaryDecodeLimit
+	}
 	if len(data) < 16 || !bytes.Equal(data[:8], hdf5Signature) {
 		return nil, fmt.Errorf("invalid HDF5 signature")
 	}
@@ -111,7 +114,7 @@ func ParseHDF5WithOptions(data []byte, _ Options) (*uir.Node, error) {
 		return nil, fmt.Errorf("truncated HDF5 superblock")
 	}
 	dirOff := binary.LittleEndian.Uint64(data[48:56])
-	if dirOff >= uint64(len(data)) {
+	if dirOff != 56 || dirOff >= uint64(len(data)) || binary.LittleEndian.Uint64(data[40:48]) != uint64(len(data)) || data[12] != 8 || data[13] != 8 {
 		return nil, fmt.Errorf("invalid HDF5 directory offset")
 	}
 	dir := data[dirOff:]
@@ -119,6 +122,9 @@ func ParseHDF5WithOptions(data []byte, _ Options) (*uir.Node, error) {
 		return nil, fmt.Errorf("truncated HDF5 directory")
 	}
 	nd := binary.LittleEndian.Uint32(dir[:4])
+	if nd > maxColumnarFields || uint64(nd)*19 > uint64(len(dir)-4) {
+		return nil, errBinaryDecodeLimit
+	}
 	off := 4
 	type meta struct {
 		name  string
@@ -127,6 +133,7 @@ func ParseHDF5WithOptions(data []byte, _ Options) (*uir.Node, error) {
 		doff  uint64
 	}
 	var cols []meta
+	seen := map[string]bool{}
 	for i := uint32(0); i < nd; i++ {
 		if off+2 > len(dir) {
 			return nil, fmt.Errorf("truncated dataset name")
@@ -137,6 +144,10 @@ func ParseHDF5WithOptions(data []byte, _ Options) (*uir.Node, error) {
 			return nil, fmt.Errorf("truncated dataset header")
 		}
 		name := string(dir[off : off+nlen])
+		if seen[name] {
+			return nil, fmt.Errorf("duplicate hdf5 dataset")
+		}
+		seen[name] = true
 		off += nlen
 		dt := dir[off]
 		off++
@@ -144,7 +155,13 @@ func ParseHDF5WithOptions(data []byte, _ Options) (*uir.Node, error) {
 		off += 8
 		do := binary.LittleEndian.Uint64(dir[off:])
 		off += 8
+		if dt > 6 || ne > maxColumnarRows || ne*uint64(nd) > maxColumnarCells || do > uint64(len(data)) || (i > 0 && (ne != cols[0].n || do < cols[i-1].doff)) {
+			return nil, fmt.Errorf("invalid hdf5 dataset metadata")
+		}
 		cols = append(cols, meta{name, dt, ne, do})
+	}
+	if len(cols) > 0 && cols[0].doff != dirOff+uint64(off) || len(cols) == 0 && dirOff+uint64(off) != uint64(len(data)) {
+		return nil, fmt.Errorf("invalid hdf5 directory extent")
 	}
 
 	nRows := 0
@@ -153,7 +170,11 @@ func ParseHDF5WithOptions(data []byte, _ Options) (*uir.Node, error) {
 	}
 	values := make([][]any, len(cols))
 	for i, c := range cols {
-		payload := data[c.doff:]
+		end := uint64(len(data))
+		if i+1 < len(cols) {
+			end = cols[i+1].doff
+		}
+		payload := data[c.doff:end]
 		vals, err := readHDF5Values(payload, c.dtype, int(c.n))
 		if err != nil {
 			return nil, err
@@ -268,6 +289,16 @@ func writeHDF5Value(buf *bytes.Buffer, dtype byte, v any, remaining *int) error 
 }
 
 func readHDF5Values(payload []byte, dtype byte, n int) ([]any, error) {
+	minBytes := 4
+	switch dtype {
+	case 6:
+		minBytes = 1
+	case 1, 3:
+		minBytes = 8
+	}
+	if n < 0 || n > len(payload)/minBytes {
+		return nil, fmt.Errorf("invalid hdf5 dataset count")
+	}
 	out := make([]any, 0, n)
 	off := 0
 	for i := 0; i < n; i++ {
@@ -308,7 +339,7 @@ func readHDF5Values(payload []byte, dtype byte, n int) ([]any, error) {
 			}
 			l := int(binary.LittleEndian.Uint32(payload[off:]))
 			off += 4
-			if off+l > len(payload) {
+			if l < 0 || l > len(payload)-off {
 				return nil, fmt.Errorf("eof hdf5 bytes")
 			}
 			if dtype == 4 {
@@ -319,6 +350,9 @@ func readHDF5Values(payload []byte, dtype byte, n int) ([]any, error) {
 			}
 			off += l
 		}
+	}
+	if off != len(payload) {
+		return nil, fmt.Errorf("trailing hdf5 dataset bytes")
 	}
 	return out, nil
 }

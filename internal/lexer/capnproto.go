@@ -15,6 +15,9 @@ type CapnProtoLexer struct {
 }
 
 func (l *CapnProtoLexer) Parse(input string) (*ast.CapnProtoFile, error) {
+	if len(input) > maxSchemaBytes {
+		return nil, fmt.Errorf("schema exceeds size limit")
+	}
 	l.scan.Init(strings.NewReader(input))
 	l.scan.Mode = scanner.ScanIdents | scanner.ScanStrings | scanner.ScanInts | scanner.ScanFloats
 	l.scan.Whitespace = 1<<'\t' | 1<<'\n' | 1<<'\r' | 1<<' '
@@ -34,7 +37,7 @@ func (l *CapnProtoLexer) Parse(input string) (*ast.CapnProtoFile, error) {
 	return file, nil
 }
 
-func (l *CapnProtoLexer) next() { l.tok = l.scan.Scan() }
+func (l *CapnProtoLexer) next()        { l.tok = l.scan.Scan() }
 func (l *CapnProtoLexer) text() string { return l.scan.TokenText() }
 
 func (l *CapnProtoLexer) parseStruct() (*ast.CapnProtoStruct, error) {

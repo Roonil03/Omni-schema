@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"sort"
 	"strconv"
 	"strings"
 
@@ -114,8 +115,13 @@ func valueToUIR(key string, v any) *uir.Node {
 
 // MapToUIR converts a map[string]any into UIR child nodes under the given parent.
 func MapToUIR(parent *uir.Node, data map[string]any) {
-	for k, v := range data {
-		parent.AddChild(valueToUIR(k, v))
+	keys := make([]string, 0, len(data))
+	for k := range data {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for _, k := range keys {
+		parent.AddChild(valueToUIR(k, data[k]))
 	}
 }
 
