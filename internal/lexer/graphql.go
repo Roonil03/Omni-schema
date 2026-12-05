@@ -132,7 +132,7 @@ func (l *GraphQLLexer) parseTypeRef() (*ast.GraphQLTypeRef, error) {
 	return ref, nil
 }
 
-func (l *GraphQLLexer) parseFields() ([]*ast.GraphQLFieldDefinition, error) {
+func (l *GraphQLLexer) parseFields(input bool) ([]*ast.GraphQLFieldDefinition, error) {
 	if l.scan.TokenText() != "{" {
 		return nil, fmt.Errorf("expected '{'")
 	}
@@ -164,6 +164,16 @@ func (l *GraphQLLexer) parseFields() ([]*ast.GraphQLFieldDefinition, error) {
 			return nil, err
 		}
 		field.Type = typeRef
+		if l.scan.TokenText() == "=" {
+			if !input {
+				return nil, fmt.Errorf("defaults are not allowed on GraphQL output fields")
+			}
+			literal, err := l.parseDefaultLiteral(typeRef)
+			if err != nil {
+				return nil, err
+			}
+			field.DefaultValue = literal
+		}
 		field.Directives = l.parseDirectives()
 		fields = append(fields, field)
 	}
@@ -201,7 +211,7 @@ func (l *GraphQLLexer) parseTypeDefinition() (*ast.GraphQLTypeDefinition, error)
 		}
 	}
 
-	fields, err := l.parseFields()
+	fields, err := l.parseFields(false)
 	if err != nil {
 		return nil, err
 	}
@@ -218,7 +228,7 @@ func (l *GraphQLLexer) parseInterfaceDefinition() (*ast.GraphQLInterfaceDefiniti
 	def := &ast.GraphQLInterfaceDefinition{Name: l.scan.TokenText()}
 	l.next() // consume interface name
 
-	fields, err := l.parseFields()
+	fields, err := l.parseFields(false)
 	if err != nil {
 		return nil, err
 	}
@@ -235,7 +245,7 @@ func (l *GraphQLLexer) parseInputDefinition() (*ast.GraphQLInputDefinition, erro
 	def := &ast.GraphQLInputDefinition{Name: l.scan.TokenText()}
 	l.next() // consume input name
 
-	fields, err := l.parseFields()
+	fields, err := l.parseFields(true)
 	if err != nil {
 		return nil, err
 	}
@@ -341,14 +351,37 @@ func (l *GraphQLLexer) parseArgumentDefs() ([]*ast.GraphQLArgumentDefinition, er
 		}
 		a.Type = tr
 		if l.scan.TokenText() == "=" {
-			l.next()
-			a.DefaultValue = l.scan.TokenText()
-			l.next()
+			literal, err := l.parseDefaultLiteral(tr)
+			if err != nil {
+				return nil, err
+			}
+			a.DefaultValue = literal
 		}
 		args = append(args, a)
 	}
 	l.next()
 	return args, nil
+}
+
+// Preserve exactly the supported scalar GraphQL literal, including its lexical
+// form and explicit null. Composite defaults are outside this parser's subset
+// and must fail closed rather than disappear from registry compatibility checks.
+func (l *GraphQLLexer) parseDefaultLiteral(typ *ast.GraphQLTypeRef) (string, error) {
+	l.next() // consume '='
+	sign := ""
+	if l.scan.TokenText() == "-" {
+		sign = "-"
+		l.next()
+	}
+	if l.tok != scanner.Int && l.tok != scanner.Float && (sign != "" || (l.tok != scanner.Ident && l.tok != scanner.String)) {
+		return "", fmt.Errorf("unsupported GraphQL default literal: expected scalar value")
+	}
+	literal := sign + l.scan.TokenText()
+	if literal == "null" && typ != nil && typ.IsNonNull {
+		return "", fmt.Errorf("null default is not permitted for a non-null GraphQL input")
+	}
+	l.next()
+	return literal, nil
 }
 
 func (l *GraphQLLexer) parseDirectives() []ast.GraphQLDirective {

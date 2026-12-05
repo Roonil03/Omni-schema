@@ -1,6 +1,8 @@
 package lower
 
 import (
+	"fmt"
+
 	"omni-schema/internal/ast"
 	"omni-schema/internal/uir"
 )
@@ -90,11 +92,17 @@ func joinComma(ss []string) string {
 func lowerFields(parent *uir.Node, fields []*ast.GraphQLFieldDefinition) {
 	for _, field := range fields {
 		fieldNode := lowerTypeRef(field.Name, field.Type)
+		if field.DefaultValue != nil {
+			fieldNode.SetAnnotation("gql_default", fmt.Sprint(field.DefaultValue))
+		}
 		if len(field.Arguments) > 0 {
 			fieldNode.SetAnnotation("has_args", "true")
 			for _, a := range field.Arguments {
 				arg := lowerTypeRef(a.Name, a.Type)
 				arg.SetAnnotation("kind", "argument")
+				if a.DefaultValue != nil {
+					arg.SetAnnotation("gql_default", fmt.Sprint(a.DefaultValue))
+				}
 				fieldNode.AddChild(arg)
 			}
 		}

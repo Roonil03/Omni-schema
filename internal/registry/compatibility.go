@@ -251,9 +251,15 @@ func (c *compatCheck) gqlInputs(path string, old, new *uir.Node) {
 			continue
 		}
 		c.gqlType(p, f.TypeExpr, n.TypeExpr)
+		// Omission of an input with a default was permitted even when the
+		// declared type was non-null. A changed default can also change a
+		// previously valid omitted input's meaning; reject conservatively.
+		if before, after := f.Annotation("gql_default"), n.Annotation("gql_default"); before != after && (before != "" || !required(f)) {
+			c.issue(p, "input default changed or removed")
+		}
 	}
 	for _, f := range sortedChildren(new) {
-		if input(f) && old.ChildByKey(f.Key) == nil && required(f) && f.DefaultValue == nil {
+		if input(f) && old.ChildByKey(f.Key) == nil && required(f) && f.DefaultValue == nil && f.Annotation("gql_default") == "" {
 			c.issue(fieldPath(path, f.Key), "required input field or argument added")
 		}
 	}
