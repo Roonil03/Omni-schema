@@ -24,3 +24,8 @@ testing_files/
 
 # Local delivery notes
 /deliverables.txt
+
+# Local test suites and fixtures
+*_test.go
+/tests/
+/scripts/container-smoke.ps1

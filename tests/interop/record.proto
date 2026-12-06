@@ -1,9 +1,0 @@
-syntax = "proto3";
-message Record {
-  int64 id = 1;
-  sint64 delta = 2;
-  string label = 3;
-  bool active = 4;
-  double value = 5;
-  bytes blob = 6;
-}

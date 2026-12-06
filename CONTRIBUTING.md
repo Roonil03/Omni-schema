@@ -1,6 +1,6 @@
 # Contributing
 
-Submit focused changes with tests that show the expected behavior. Read the [API reference](./API_DOCUMENTATION.md) before changing request handling or a format's supported values.
+Keep test files in your local checkout and include the commands and results in your pull request. A fresh clone omits the test suite. The linked test files come from the last revision that tracked them. Read the [API reference](./API_DOCUMENTATION.md) before changing request handling or a format's supported values.
 
 ## Choose a change
 
@@ -80,13 +80,13 @@ Run the named test while developing:
 go test ./internal/codec -run '^TestCBORPreservesReportName$' -count=1
 ```
 
-Cover normal input and the failure you fixed. For format changes, include empty values, Unicode, numeric limits, nested values, malformed data, and values the target cannot represent. Assert that unsupported values return an error rather than corrupt output. See the [CBOR cases](./internal/codec/cbor_variations_test.go), [HTTP cases](./cmd/server/cbor_variations_test.go), and [round-trip tests](./internal/codec/roundtrip_test.go).
+Cover normal input and the failure you fixed. For format changes, include empty values, Unicode, numeric limits, nested values, malformed data, and values the target cannot represent. Assert that unsupported values return an error rather than corrupt output. See the [CBOR cases](https://github.com/Roonil03/Omni-schema/blob/63954155e8603384207da36e72c9209a36fabc13/internal/codec/cbor_variations_test.go), [HTTP cases](https://github.com/Roonil03/Omni-schema/blob/63954155e8603384207da36e72c9209a36fabc13/cmd/server/cbor_variations_test.go), and [round-trip tests](https://github.com/Roonil03/Omni-schema/blob/63954155e8603384207da36e72c9209a36fabc13/internal/codec/roundtrip_test.go).
 
 For a new format, update [registration](./internal/codec/registry.go), [identifiers and aliases](./internal/codec/formats.go), [options](./internal/codec/options.go), and the server's output filename and content type. Add tests against every advertised source and target. Add streaming tests if the format supports subscriptions. Document format limits and external reader compatibility; do not claim full standard support from internal round trips.
 
 ## Run checks
 
-Run [independent interoperability tests](./tests/interop/README.md) for changes affecting Protobuf, Avro, Parquet, or HDF5. Keep external test packages isolated from production Go dependencies. Update [OpenAPI](./openapi.json) and the [API reference](./API_DOCUMENTATION.md) when changing HTTP behavior. Run the [container smoke test](./docs/containers.md) for packaging, storage, authentication, or lifecycle changes. See [parser fuzz targets](./docs/conversions.md) and [repeatable benchmarks](./docs/benchmarks.md) for wider coverage.
+Run [independent interoperability tests](https://github.com/Roonil03/Omni-schema/blob/63954155e8603384207da36e72c9209a36fabc13/tests/interop/README.md) for changes affecting Protobuf, Avro, Parquet, or HDF5. Keep external test packages isolated from production Go dependencies. Update [OpenAPI](./openapi.json) and the [API reference](./API_DOCUMENTATION.md) when changing HTTP behavior. Run the [container smoke test](./docs/containers.md) for packaging, storage, authentication, or lifecycle changes. See [parser fuzz targets](./docs/conversions.md) and [repeatable benchmarks](./docs/benchmarks.md) for wider coverage.
 
 The race detector requires cgo to be enabled and, on systems other than macOS, a suitable C compiler. See the [Go race detector requirements](https://go.dev/doc/articles/race_detector#Requirements) for supported platforms and Windows compiler requirements.
 
@@ -125,7 +125,7 @@ For parser changes, use the existing fuzz test [test with automatically varied i
 go test ./internal/codec -run '^$' -fuzz FuzzCBOR -fuzztime=15s
 ```
 
-See [the fuzz test](./internal/codec/cbor_test.go) before adding seeds or another target.
+See [the fuzz test](https://github.com/Roonil03/Omni-schema/blob/63954155e8603384207da36e72c9209a36fabc13/internal/codec/cbor_test.go) before adding seeds or another target.
 
 ## Open a pull request
 

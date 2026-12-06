@@ -60,7 +60,7 @@ The links in the name column lead to official format documentation. Checkmarks l
 
 ### Complete conversion matrix (100 pairwise routes)
 
-All ten advertised identifiers can be used as both source and target. This gives 100 ordered routes, including same-format conversions. The [HTTP matrix](./cmd/server/morph_matrix_test.go) exercises a common fixture on every route. A checkmark means the route exists, not that all values or external files work.
+All ten advertised identifiers can be used as both source and target. This gives 100 ordered routes, including same-format conversions. The [HTTP matrix](https://github.com/Roonil03/Omni-schema/blob/63954155e8603384207da36e72c9209a36fabc13/cmd/server/morph_matrix_test.go) exercises a common fixture on every route. A checkmark means the route exists, not that all values or external files work.
 
 ### Format limits
 
@@ -70,7 +70,7 @@ Protobuf and Cap'n Proto require a registered schema for faithful field names an
 
 HTTP GraphQL output is SDL [text that defines GraphQL types]. It is a schema description, not a data round trip. The GraphQL decoder accepts result JSON or supported SDL through [ParseGraphQL](./internal/codec/graphql.go). Schema-bound subscriptions using the `graphql` target produce selected result data. The project does not implement a full GraphQL query execution engine.
 
-Avro uses OCF [Avro's file container] with the null codec [uncompressed file blocks]. Independent Protobuf and Avro checks cover the documented subset in both directions. The current Parquet and HDF5 bytes are Omni-specific representations; independent readers reject them. Their standard signatures do not make them interoperable standard files. See [independent tests and feature limits](./tests/interop/README.md) before choosing a file format for an external application.
+Avro uses OCF [Avro's file container] with the null codec [uncompressed file blocks]. Independent Protobuf and Avro checks cover the documented subset in both directions. The current Parquet and HDF5 bytes are Omni-specific representations; independent readers reject them. Their standard signatures do not make them interoperable standard files. See [independent tests and feature limits](https://github.com/Roonil03/Omni-schema/blob/63954155e8603384207da36e72c9209a36fabc13/tests/interop/README.md) before choosing a file format for an external application.
 
 OData supports JSON response objects containing `@odata.context`, `@odata.type`, and `value`, with supported EDM [OData's data type model] annotations. It does not execute `$filter`, `$expand`, or other OData queries. See [OData](./internal/codec/odata.go).
 
@@ -140,7 +140,7 @@ All schema and type selectors are query parameters:
 | `schema` | Fallback for both schema selectors |
 | `type` | Fallback for both type selectors |
 
-For HTTP conversion, `sourceType` and `targetType` select types independently; `type=User` supplies `User` for either selector that is absent. An explicitly named missing schema returns `404`. Explicit type names are checked only when the corresponding source or target schema is present; a name absent from that schema returns `400`. Schema-aware Protobuf and Cap'n Proto decoding reject an ambiguous source schema with `400`. Target projection also resolves the payload type and returns `400` for ambiguity. Select `sourceType` or `targetType` for a schema with several candidates. Unknown input fields can be dropped. An empty encoded result returns `400`. Selected output fields are returned directly without an extra root wrapper. See [type resolution](./internal/uir/schema.go) and [HTTP schema tests](./cmd/server/cbor_variations_test.go).
+For HTTP conversion, `sourceType` and `targetType` select types independently; `type=User` supplies `User` for either selector that is absent. An explicitly named missing schema returns `404`. Explicit type names are checked only when the corresponding source or target schema is present; a name absent from that schema returns `400`. Schema-aware Protobuf and Cap'n Proto decoding reject an ambiguous source schema with `400`. Target projection also resolves the payload type and returns `400` for ambiguity. Select `sourceType` or `targetType` for a schema with several candidates. Unknown input fields can be dropped. An empty encoded result returns `400`. Selected output fields are returned directly without an extra root wrapper. See [type resolution](./internal/uir/schema.go) and [HTTP schema tests](https://github.com/Roonil03/Omni-schema/blob/63954155e8603384207da36e72c9209a36fabc13/cmd/server/cbor_variations_test.go).
 
 ### Conversion output
 
@@ -385,6 +385,6 @@ The CBOR benchmark [timed repeated code execution] encodes and decodes the same 
 go test ./internal/codec -run '^$' -bench BenchmarkCBORRoundTrip -benchmem -count=3
 ```
 
-See [benchmark code](./internal/codec/cbor_test.go), [HTTP route tests](./cmd/server/morph_matrix_test.go), and [contributor testing instructions](./CONTRIBUTING.md#run-checks).
+See [benchmark code](https://github.com/Roonil03/Omni-schema/blob/63954155e8603384207da36e72c9209a36fabc13/internal/codec/cbor_test.go), [HTTP route tests](https://github.com/Roonil03/Omni-schema/blob/63954155e8603384207da36e72c9209a36fabc13/cmd/server/morph_matrix_test.go), and [contributor testing instructions](./CONTRIBUTING.md#run-checks).
 
 [README](./README.md) · [Credits](./Credits.md) · [Contributing](./CONTRIBUTING.md)

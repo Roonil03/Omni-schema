@@ -10,7 +10,7 @@ Use the Go benchmark commands below for CPU [processor] and allocation compariso
 go test ./cmd/server -run '^$' -bench BenchmarkMorphPayloads -benchmem -count=3 -cpu=1,4,10
 ```
 
-Go's `-cpu` values set processor parallelism [number of Go threads running simultaneously], not an exact number of active HTTP clients. `RunParallel` varies active workers with this setting. Record the CPU model, OS, Go version, commit, Docker limits, byte size, `ns/op`, `B/op`, and `allocs/op`. See [the benchmark](../cmd/server/benchmark_test.go).
+Go's `-cpu` values set processor parallelism [number of Go threads running simultaneously], not an exact number of active HTTP clients. `RunParallel` varies active workers with this setting. Record the CPU model, OS, Go version, commit, Docker limits, byte size, `ns/op`, `B/op`, and `allocs/op`. See [the benchmark](https://github.com/Roonil03/Omni-schema/blob/63954155e8603384207da36e72c9209a36fabc13/cmd/server/benchmark_test.go).
 
 A local measurement setup uses Windows/amd64, Go 1.27.1, and an Intel Core i9-11900H at 2.50 GHz, without container limits. The short smoke workload uses `-benchtime=100ms -count=1 -cpu=1,4,10`; use the three-repeat command above for comparisons. In PowerShell, quote `'-cpu=1,4,10'` so commas remain part of one argument. Handler throughput from these runs is not a remote request percentile.
 

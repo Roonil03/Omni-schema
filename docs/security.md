@@ -16,7 +16,7 @@ Health, readiness, and metrics remain unauthenticated for orchestrators. Keep th
 
 Forwarded headers are ignored by default. Set `OMNI_TRUSTED_PROXIES` to comma-separated IP CIDR ranges [networks allowed to forward client addresses]. Configure only actual proxy ranges, not `0.0.0.0/0`. The server walks `X-Forwarded-For` from the trusted peer toward the client and stops at the first untrusted address. Invalid or overlong chains fall back to the socket peer.
 
-The proxy must replace or correctly append forwarding headers. An attacker-controlled proxy configuration can still defeat address-based quotas. Invalid token changes do not create new authenticated quotas. The limiter holds at most 4,096 identities; new identities are rejected while that capacity is full. It expires old entries when capacity is reached. See [tests](../cmd/server/security_test.go).
+The proxy must replace or correctly append forwarding headers. An attacker-controlled proxy configuration can still defeat address-based quotas. Invalid token changes do not create new authenticated quotas. The limiter holds at most 4,096 identities; new identities are rejected while that capacity is full. It expires old entries when capacity is reached. See [tests](https://github.com/Roonil03/Omni-schema/blob/63954155e8603384207da36e72c9209a36fabc13/cmd/server/security_test.go).
 
 ## Resource limits
 
