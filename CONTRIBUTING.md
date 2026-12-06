@@ -88,6 +88,8 @@ For a new format, update [registration](./internal/codec/registry.go), [identifi
 
 Run [independent interoperability tests](./tests/interop/README.md) for changes affecting Protobuf, Avro, Parquet, or HDF5. Keep external test packages isolated from production Go dependencies. Update [OpenAPI](./openapi.json) and the [API reference](./API_DOCUMENTATION.md) when changing HTTP behavior. Run the [container smoke test](./docs/containers.md) for packaging, storage, authentication, or lifecycle changes. See [parser fuzz targets](./docs/conversions.md) and [repeatable benchmarks](./docs/benchmarks.md) for wider coverage.
 
+The race detector requires cgo to be enabled and, on systems other than macOS, a suitable C compiler. See the [Go race detector requirements](https://go.dev/doc/articles/race_detector#Requirements) for supported platforms and Windows compiler requirements.
+
 Format changed Go files, then run all package tests, the race detector [check for unsafe concurrent memory access], and static checks [checks without running the server]:
 
 ```bash
