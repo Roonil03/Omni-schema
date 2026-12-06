@@ -9,6 +9,7 @@ import (
 )
 
 func TestRateLimitIsolatedByForwardedClient(t *testing.T) {
+	t.Setenv("OMNI_TRUSTED_PROXIES", "10.0.0.0/8")
 	limiter := newRateLimiter(2, time.Minute)
 	handler := limiter.middleware(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusNoContent)
@@ -16,6 +17,7 @@ func TestRateLimitIsolatedByForwardedClient(t *testing.T) {
 
 	request := func(forwardedFor string) *httptest.ResponseRecorder {
 		req := httptest.NewRequest(http.MethodGet, "/healthz", nil)
+		req.RemoteAddr = "10.0.0.2:1234"
 		req.Header.Set("X-Forwarded-For", forwardedFor)
 		rr := httptest.NewRecorder()
 		handler.ServeHTTP(rr, req)
@@ -41,6 +43,7 @@ func TestRateLimitIsolatedByForwardedClient(t *testing.T) {
 }
 
 func TestRateLimitUsesCredentialWithoutForwardedAddress(t *testing.T) {
+	t.Setenv("OMNI_TENANT_TOKENS", `{"a":"user-a","b":"user-b"}`)
 	limiter := newRateLimiter(1, time.Minute)
 	handler := limiter.middleware(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusNoContent)

@@ -277,6 +277,9 @@ func ParseProtobufWithOptions(data []byte, opts Options) (*uir.Node, error) {
 		return nil, fmt.Errorf("schema type %q not found", opts.TypeName)
 	}
 	root := uir.NewNode(uir.TypeMap, "Root", nil)
+	if schema != nil {
+		root.SetAnnotation("protobuf_schema", "true")
+	}
 	if schema != nil && schema.Key != "" && schema.Key != "proto_root" && schema.Key != "graphql_root" {
 		root.Key = schema.Key
 	}
@@ -362,6 +365,9 @@ func parseProtobufMessage(data []byte, parent *uir.Node, schema *uir.Node, depth
 			parent.AddChild(decodeFixed32Field(key, bits, fieldSchema))
 		default:
 			return fmt.Errorf("unsupported wire type: %d", wireType)
+		}
+		if schema != nil && fieldSchema == nil {
+			parent.Children[len(parent.Children)-1].SetAnnotation("protobuf_unknown_field", "true")
 		}
 	}
 	return nil

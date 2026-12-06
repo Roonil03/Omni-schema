@@ -10,11 +10,16 @@ import (
 )
 
 type ProtoLexer struct {
-	scan scanner.Scanner
-	tok  rune
+	scan  scanner.Scanner
+	tok   rune
+	depth int
 }
 
 func (l *ProtoLexer) Parse(input string) (*ast.ProtoFile, error) {
+	if len(input) > maxSchemaBytes {
+		return nil, fmt.Errorf("schema exceeds size limit")
+	}
+	l.depth = 0
 	l.scan.Init(strings.NewReader(input))
 	l.scan.Mode = scanner.ScanIdents | scanner.ScanStrings | scanner.ScanInts | scanner.ScanFloats | scanner.ScanComments
 	l.scan.Whitespace = 1<<'\t' | 1<<'\n' | 1<<'\r' | 1<<' '
@@ -73,7 +78,7 @@ func (l *ProtoLexer) Parse(input string) (*ast.ProtoFile, error) {
 	return file, nil
 }
 
-func (l *ProtoLexer) next() { l.tok = l.scan.Scan() }
+func (l *ProtoLexer) next()        { l.tok = l.scan.Scan() }
 func (l *ProtoLexer) text() string { return l.scan.TokenText() }
 
 func (l *ProtoLexer) expect(s string) error {
@@ -136,6 +141,11 @@ func (l *ProtoLexer) parseOption() (string, string, error) {
 }
 
 func (l *ProtoLexer) parseMessage() (*ast.ProtoMessage, error) {
+	l.depth++
+	defer func() { l.depth-- }()
+	if l.depth > maxSchemaDepth {
+		return nil, fmt.Errorf("schema nesting exceeds limit")
+	}
 	l.next()
 	if l.tok != scanner.Ident {
 		return nil, fmt.Errorf("expected message name")

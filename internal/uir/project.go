@@ -42,6 +42,28 @@ type ProjectOptions struct {
 	NameMatch          NameMatchPolicy
 	SchemaRoot         *Node
 	Report             *ConversionReport
+	path               string
+	depth              int
+	budget             *projectionBudget
+}
+
+const (
+	maxProjectionWork  = 100_000
+	maxProjectionDepth = 128
+	maxProjectionPath  = 8192
+)
+
+type projectionBudget struct {
+	remaining int
+	named     map[string]*Node
+}
+
+func (b *projectionBudget) spend(n int) error {
+	if n < 0 || n > b.remaining {
+		return fmt.Errorf("projection complexity limit exceeded")
+	}
+	b.remaining -= n
+	return nil
 }
 
 func DefaultProjectOptions() ProjectOptions {
@@ -72,21 +94,64 @@ func Project(data *Node, schema *Node, opts ...ProjectOptions) (*Node, error) {
 	root := opt.SchemaRoot
 	if root == nil && schema != nil {
 		root = schema
-		for root.Parent != nil {
+		for depth := 0; root.Parent != nil; depth++ {
+			if depth >= maxProjectionDepth {
+				return nil, fmt.Errorf("projection schema parent depth exceeded")
+			}
 			root = root.Parent
 		}
 		opt.SchemaRoot = root
 	}
+	if schema == nil {
+		return data, nil
+	}
+	opt.path = "$"
+	opt.depth = 0
+	opt.budget = &projectionBudget{remaining: maxProjectionWork}
 	return projectNode(data, schema, schema.Key, opt)
 }
 
+// FieldPath builds a JSONPath-like field location with unambiguous quoted keys.
+func FieldPath(parent, key string) string {
+	return parent + "[" + strconv.Quote(key) + "]"
+}
+
 func projectNode(data *Node, schema *Node, typeName string, opt ProjectOptions) (*Node, error) {
+	if opt.depth >= maxProjectionDepth || len(opt.path) > maxProjectionPath {
+		return nil, fmt.Errorf("projection depth or path limit exceeded")
+	}
+	if err := opt.budget.spend(1); err != nil {
+		return nil, err
+	}
+	opt.depth++
 	if schema == nil {
 		return data, nil
 	}
 
+	// Presence belongs to the field (including a list element), rather than the
+	// resolved named type. Handle it before resolving references or projecting
+	// containers so explicit nulls never become type zero values or empty maps.
+	if data == nil || data.Presence == PresenceMissing {
+		return applyMissing(schema, typeName, opt)
+	}
+	if data.Type == TypeNull || data.Presence == PresenceNull {
+		if isRequired(schema) {
+			return nil, fmt.Errorf("field %s: required field is null", opt.path)
+		}
+		projected := NewNode(TypeNull, typeName, nil)
+		copyMeta(projected, schema)
+		return projected, nil
+	}
+
 	if schema.Type == TypeRef {
-		resolved := resolveRef(schema, opt.SchemaRoot)
+		name := schema.Annotation("gql_type")
+		if name == "" {
+			name = schema.Key
+		}
+		resolved, err := resolveNamed(name, opt)
+		if err != nil {
+			return nil, err
+		}
 		if resolved != nil {
 			schema = resolved
 		}
@@ -95,22 +160,13 @@ func projectNode(data *Node, schema *Node, typeName string, opt ProjectOptions) 
 	if schema.Type != TypeMap && schema.Type != TypeArray && schema.Type != TypeUnion && schema.Type != TypeInterface && schema.Type != TypeDefinition {
 		projected := NewNode(schema.Type, typeName, nil)
 		copyMeta(projected, schema)
-		if data == nil || data.Presence == PresenceMissing {
-			return applyMissing(schema, typeName, opt)
-		}
-		if data.Type == TypeNull || data.Presence == PresenceNull {
-			if schema.Cardinality == CardinalityRequired || schema.Annotation("nonNull") == "true" {
-				return nil, fmt.Errorf("field '%s': required field is null", schema.Key)
-			}
-			projected.Type = TypeNull
-			projected.Presence = PresenceNull
-			return projected, nil
-		}
 		val, kind, err := coerceValue(data, schema.Type, opt)
 		if err != nil {
-			return nil, fmt.Errorf("field '%s': %w", schema.Key, err)
+			return nil, fmt.Errorf("field %s: %w", opt.path, err)
 		}
-		opt.Report.Add(kind, schema.Key, "")
+		if data.Type != schema.Type || kind != ConversionLossless {
+			reportCoercion(opt.Report, opt.path, data.Type, schema.Type, kind)
+		}
 		projected.Value = val
 		projected.Presence = PresencePresent
 		return projected, nil
@@ -123,20 +179,33 @@ func projectNode(data *Node, schema *Node, typeName string, opt ProjectOptions) 
 	projected := NewNode(TypeMap, typeName, nil)
 	copyMeta(projected, schema)
 
-	if data == nil || data.Presence == PresenceMissing {
-		return applyMissing(schema, typeName, opt)
+	if data.Type != TypeMap {
+		opt.Report.AddEntry(ConversionLossy, opt.path, "shape", fmt.Sprintf("%s replaced by projected object", data.Type))
 	}
 
+	// Charge both lookup/index work and all declared fields before allocating
+	// projections. Missing/defaulted fields can expand a small input massively.
+	if err := opt.budget.spend(len(data.Children)); err != nil {
+		return nil, err
+	}
+	if err := opt.budget.spend(len(schema.Children)); err != nil {
+		return nil, err
+	}
 	dataIndex := indexDataChildren(data, opt.NameMatch)
 	matchedData := make(map[string]bool)
 
 	for _, schemaField := range schema.Children {
+		if len(schemaField.Key) > maxProjectionPath-len(opt.path) {
+			return nil, fmt.Errorf("projection field path limit exceeded")
+		}
+		childOpt := opt
+		childOpt.path = FieldPath(opt.path, schemaField.Key)
 		dataChild, err := dataIndex.lookup(schemaField)
 		if err != nil {
 			return nil, err
 		}
 		if dataChild == nil {
-			child, err := applyMissing(schemaField, schemaField.Key, opt)
+			child, err := applyMissing(schemaField, schemaField.Key, childOpt)
 			if err != nil {
 				return nil, err
 			}
@@ -146,13 +215,21 @@ func projectNode(data *Node, schema *Node, typeName string, opt ProjectOptions) 
 			continue
 		}
 		matchedData[dataChild.Key] = true
+		if dataChild.Key != schemaField.Key {
+			opt.Report.AddEntry(ConversionSafeCoerce, childOpt.path, "rename", fmt.Sprintf("matched source field %q", dataChild.Key))
+		}
 
 		targetSchema := schemaField
 		if schemaField.Type == TypeRef || schemaField.Type == TypeMap && schemaField.Annotation("gql_type") != "" && len(schemaField.Children) == 0 {
-			if resolved := resolveNamed(schemaField.Annotation("gql_type"), opt.SchemaRoot); resolved != nil {
+			resolved, err := resolveNamed(schemaField.Annotation("gql_type"), opt)
+			if err != nil {
+				return nil, err
+			}
+			if resolved != nil {
 				targetSchema = resolved.CloneShallow()
 				targetSchema.Key = schemaField.Key
 				targetSchema.Cardinality = schemaField.Cardinality
+				targetSchema.TypeExpr = schemaField.TypeExpr
 				for k, v := range schemaField.TypeAnnotations {
 					targetSchema.SetAnnotation(k, v)
 				}
@@ -161,7 +238,7 @@ func projectNode(data *Node, schema *Node, typeName string, opt ProjectOptions) 
 			}
 		}
 
-		childProjected, err := projectNode(dataChild, targetSchema, schemaField.Key, opt)
+		childProjected, err := projectNode(dataChild, targetSchema, schemaField.Key, childOpt)
 		if err != nil {
 			return nil, err
 		}
@@ -171,14 +248,20 @@ func projectNode(data *Node, schema *Node, typeName string, opt ProjectOptions) 
 		}
 	}
 
-	if opt.UnknownFields != UnknownFieldIgnore {
-		for _, dc := range data.Children {
-			if !matchedData[dc.Key] {
-				if opt.UnknownFields == UnknownFieldStrict {
-					return nil, fmt.Errorf("unknown field in data: %s", dc.Key)
-				}
-				projected.AddChild(dc)
+	for _, dc := range data.Children {
+		if matchedData[dc.Key] {
+			continue
+		}
+		if opt.UnknownFields == UnknownFieldStrict {
+			return nil, fmt.Errorf("unknown field in data: %s", dc.Key)
+		}
+		if opt.UnknownFields == UnknownFieldPreserve {
+			projected.AddChild(dc)
+		} else {
+			if len(dc.Key) > maxProjectionPath-len(opt.path) {
+				return nil, fmt.Errorf("projection field path limit exceeded")
 			}
+			opt.Report.AddEntry(ConversionLossy, FieldPath(opt.path, dc.Key), "dropped_field", "not declared by target schema")
 		}
 	}
 
@@ -189,40 +272,62 @@ func projectArray(data *Node, schema *Node, typeName string, opt ProjectOptions)
 	arrayNode := NewNode(TypeArray, typeName, nil)
 	copyMeta(arrayNode, schema)
 
-	if data == nil || data.Presence == PresenceMissing {
-		return applyMissing(schema, typeName, opt)
-	}
 	if data.Type != TypeArray {
-		return nil, fmt.Errorf("field '%s': expected array", typeName)
+		return nil, fmt.Errorf("field %s: expected array", opt.path)
+	}
+	if err := opt.budget.spend(len(data.Children)); err != nil {
+		return nil, err
 	}
 
-	elemSchema := schema
+	elemSchema := NewNode(schema.ElementType, "element", nil)
 	if len(schema.Children) > 0 {
 		elemSchema = schema.Children[0]
-	}
-
-	for _, elem := range data.Children {
-		if schema.ElementType == TypeMap || elemSchema.Type == TypeMap || elemSchema.Type == TypeRef {
-			projElem, err := projectNode(elem, elemSchema, schema.Key+"_item", opt)
+	} else if schema.Annotation("proto_type") != "" {
+		// Repeated protobuf elements cannot be null even though their list is
+		// optional; the element schema has no separate lowered child.
+		elemSchema.Cardinality = CardinalityRequired
+		elemSchema.SetAnnotation("proto_type", schema.Annotation("proto_type"))
+		if schema.ElementType == TypeMap {
+			named, err := resolveNamed(schema.Annotation("proto_type"), opt)
 			if err != nil {
 				return nil, err
 			}
-			arrayNode.AddChild(projElem)
-		} else {
-			val, kind, err := coerceValue(elem, schema.ElementType, opt)
-			if err != nil {
-				return nil, fmt.Errorf("array element '%s': %w", schema.Key, err)
+			if named != nil {
+				elemSchema = named.CloneShallow()
+				elemSchema.Children = named.Children
+				elemSchema.Cardinality = CardinalityRequired
 			}
-			opt.Report.Add(kind, schema.Key, "")
-			scalarElem := NewNode(schema.ElementType, elem.Key, val)
-			arrayNode.AddChild(scalarElem)
 		}
+	}
+
+	for i, elem := range data.Children {
+		childOpt := opt
+		childOpt.path = fmt.Sprintf("%s[%d]", opt.path, i)
+		if elem == nil || elem.Presence == PresenceMissing {
+			return nil, fmt.Errorf("field %s: missing array element", childOpt.path)
+		}
+		projElem, err := projectNode(elem, elemSchema, elem.Key, childOpt)
+		if err != nil {
+			return nil, err
+		}
+		arrayNode.AddChild(projElem)
 	}
 	return arrayNode, nil
 }
 
+func reportCoercion(report *ConversionReport, path string, src, dst UIRType, kind ConversionKind) {
+	category := "coercion"
+	detail := fmt.Sprintf("%s -> %s", src, dst)
+	if kind == ConversionLossy && sameNumericFamily(src, dst) {
+		category = "precision"
+		detail += " (numeric precision or range loss)"
+	}
+	report.AddEntry(kind, path, category, detail)
+}
+
 func applyMissing(schema *Node, typeName string, opt ProjectOptions) (*Node, error) {
 	if schema.DefaultValue != nil || schema.Annotation("default") != "" {
+		opt.Report.AddEntry(ConversionSafeCoerce, opt.path, "presence", "missing value replaced by schema default")
 		def := schema.DefaultValue
 		if def == nil {
 			def = schema.Annotation("default")
@@ -237,11 +342,11 @@ func applyMissing(schema *Node, typeName string, opt ProjectOptions) (*Node, err
 		n.Presence = PresenceDefaulted
 		return n, nil
 	}
-	required := schema.Cardinality == CardinalityRequired || schema.Annotation("nonNull") == "true"
-	if required {
-		return nil, fmt.Errorf("missing required field: %s", schema.Key)
+	if isRequired(schema) {
+		return nil, fmt.Errorf("missing required field: %s", opt.path)
 	}
 	if opt.EmitNullForMissing {
+		opt.Report.AddEntry(ConversionLossy, opt.path, "presence", "missing field replaced by explicit null")
 		n := NewNode(TypeNull, typeName, nil)
 		n.Presence = PresenceNull
 		copyMeta(n, schema)
@@ -252,6 +357,10 @@ func applyMissing(schema *Node, typeName string, opt ProjectOptions) (*Node, err
 	copyMeta(n, schema)
 	n.Presence = PresenceMissing
 	return nil, nil
+}
+
+func isRequired(schema *Node) bool {
+	return schema.Cardinality == CardinalityRequired || schema.Annotation("nonNull") == "true" || schema.TypeExpr.IsNonNull()
 }
 
 func copyMeta(dst, src *Node) {
@@ -267,19 +376,40 @@ func copyMeta(dst, src *Node) {
 	dst.DefaultValue = src.DefaultValue
 }
 
-func resolveRef(schema, root *Node) *Node {
-	name := schema.Annotation("gql_type")
-	if name == "" {
-		name = schema.Key
+func resolveNamed(name string, opt ProjectOptions) (*Node, error) {
+	if name == "" || opt.SchemaRoot == nil {
+		return nil, nil
 	}
-	return resolveNamed(name, root)
-}
-
-func resolveNamed(name string, root *Node) *Node {
-	if name == "" || root == nil {
-		return nil
+	// A named type lookup used by many array elements must not rescan the
+	// complete schema for every element. Build one bounded index per projection.
+	if opt.budget.named == nil {
+		opt.budget.named = make(map[string]*Node)
+		var visit func(*Node, int) error
+		visit = func(n *Node, depth int) error {
+			if n == nil || depth >= maxProjectionDepth {
+				return fmt.Errorf("projection schema depth limit exceeded")
+			}
+			if err := opt.budget.spend(1); err != nil {
+				return err
+			}
+			switch n.Type {
+			case TypeMap, TypeEnum, TypeUnion, TypeInterface, TypeDefinition:
+				if opt.budget.named[n.Key] == nil {
+					opt.budget.named[n.Key] = n
+				}
+			}
+			for _, child := range n.Children {
+				if err := visit(child, depth+1); err != nil {
+					return err
+				}
+			}
+			return nil
+		}
+		if err := visit(opt.SchemaRoot, 0); err != nil {
+			return nil, err
+		}
 	}
-	return root.FindNamedType(name)
+	return opt.budget.named[name], nil
 }
 
 type dataFieldIndex struct {
@@ -379,8 +509,8 @@ func normalizeName(s string) string {
 }
 
 func coerceValue(data *Node, targetType UIRType, opt ProjectOptions) (any, ConversionKind, error) {
-	if data == nil || data.Value == nil || data.Type == TypeNull {
-		return zeroForType(targetType), ConversionLossless, nil
+	if data == nil || data.Value == nil || data.Type == TypeNull || data.Presence == PresenceNull || data.Presence == PresenceMissing {
+		return nil, ConversionUnsupported, fmt.Errorf("cannot coerce absent scalar value to %s", targetType)
 	}
 	if targetType == TypeBytes {
 		return coerceBytes(data, opt)
@@ -392,7 +522,7 @@ func coerceValue(data *Node, targetType UIRType, opt ProjectOptions) (any, Conve
 	entry := LookupCompat(data.Type, targetType)
 	if !entry.Allowed && data.Type != targetType && !sameNumericFamily(data.Type, targetType) {
 		if opt.Lossiness == LossyPermissive {
-			opt.Report.Add(ConversionLossy, data.Key, fmt.Sprintf("%s -> %s forced", data.Type, targetType))
+			opt.Report.AddEntry(ConversionLossy, opt.path, "coercion", fmt.Sprintf("%s -> %s forced", data.Type, targetType))
 		} else if data.Type != TypeUnknown {
 			// still attempt numeric/string paths below
 		}
@@ -403,7 +533,7 @@ func coerceValue(data *Node, targetType UIRType, opt ProjectOptions) (any, Conve
 	if data.Type != targetType && data.Type != TypeUnknown {
 		if entry.Lossless {
 			kind = ConversionLossless
-		} else if entry.Safe {
+		} else if entry.Safe || sameNumericFamily(data.Type, targetType) {
 			kind = ConversionSafeCoerce
 		} else {
 			kind = ConversionLossy
@@ -420,7 +550,8 @@ func coerceValue(data *Node, targetType UIRType, opt ProjectOptions) (any, Conve
 			if opt.Lossiness != LossyPermissive {
 				return nil, ConversionUnsupported, fmt.Errorf("cannot coerce %v to int32: overflow", val)
 			}
-			opt.Report.Add(ConversionLossy, data.Key, "int32 overflow truncated")
+			opt.Report.AddEntry(ConversionLossy, opt.path, "precision", "int32 overflow truncated")
+			k = ConversionLossy
 		}
 		return int32(i), mergeKind(kind, k), nil
 	case TypeInt64, TypeSInt64, TypeSFixed64:
@@ -438,7 +569,8 @@ func coerceValue(data *Node, targetType UIRType, opt ProjectOptions) (any, Conve
 			if opt.Lossiness != LossyPermissive {
 				return nil, ConversionUnsupported, fmt.Errorf("cannot coerce %v to uint32: overflow", val)
 			}
-			opt.Report.Add(ConversionLossy, data.Key, "uint32 overflow truncated")
+			opt.Report.AddEntry(ConversionLossy, opt.path, "precision", "uint32 overflow truncated")
+			k = ConversionLossy
 		}
 		return uint32(u), mergeKind(kind, k), nil
 	case TypeUInt64, TypeFixed64:
@@ -455,8 +587,9 @@ func coerceValue(data *Node, targetType UIRType, opt ProjectOptions) (any, Conve
 		if opt.Lossiness == LossyStrict && float64(float32(f)) != f && !math.IsInf(f, 0) && !math.IsNaN(f) {
 			return nil, ConversionUnsupported, fmt.Errorf("cannot safely coerce float64 %v to float32: precision loss", f)
 		}
-		if float64(float32(f)) != f {
+		if float64(float32(f)) != f && !math.IsNaN(f) {
 			k = ConversionLossy
+			opt.Report.AddEntry(k, opt.path, "precision", "float64 to float32 precision loss")
 		}
 		return float32(f), mergeKind(kind, k), nil
 	case TypeFloat64:
@@ -475,7 +608,15 @@ func coerceValue(data *Node, targetType UIRType, opt ProjectOptions) (any, Conve
 		case bool:
 			return v, kind, nil
 		case int64:
-			return v != 0, ConversionSafeCoerce, nil
+			return numericBoolean(v == 0, v == 1)
+		case int32:
+			return numericBoolean(v == 0, v == 1)
+		case int:
+			return numericBoolean(v == 0, v == 1)
+		case uint32:
+			return numericBoolean(v == 0, v == 1)
+		case uint64:
+			return numericBoolean(v == 0, v == 1)
 		case string:
 			b, err := strconv.ParseBool(v)
 			if err != nil {
@@ -490,6 +631,15 @@ func coerceValue(data *Node, targetType UIRType, opt ProjectOptions) (any, Conve
 	default:
 		return val, kind, nil
 	}
+}
+
+// Numeric truthiness is reversible only for 0 and 1. Preserve legacy truthy
+// behavior in ordinary conversions, but report loss for every other integer.
+func numericBoolean(zero, one bool) (any, ConversionKind, error) {
+	if zero || one {
+		return one, ConversionSafeCoerce, nil
+	}
+	return true, ConversionLossy, nil
 }
 
 func coerceBytes(data *Node, opt ProjectOptions) (any, ConversionKind, error) {
@@ -584,12 +734,12 @@ func floatToInt64(f float64, lossiness LossinessPolicy) (int64, ConversionKind, 
 		if lossiness == LossySafe {
 			return 0, ConversionUnsupported, fmt.Errorf("cannot safely coerce float %v to int: rounding required", f)
 		}
-		if f > math.MaxInt64 || f < math.MinInt64 {
+		if f >= math.Exp2(63) || f < -math.Exp2(63) {
 			return 0, ConversionUnsupported, fmt.Errorf("cannot coerce float %v to int: overflow", f)
 		}
 		return int64(f), ConversionLossy, nil
 	}
-	if f > math.MaxInt64 || f < math.MinInt64 {
+	if f >= math.Exp2(63) || f < -math.Exp2(63) {
 		return 0, ConversionUnsupported, fmt.Errorf("cannot coerce float %v to int: overflow", f)
 	}
 	return int64(f), ConversionSafeCoerce, nil
@@ -618,14 +768,14 @@ func toUint64(val any, lossiness LossinessPolicy) (uint64, ConversionKind, error
 		}
 		return uint64(v), ConversionSafeCoerce, nil
 	case float64:
+		if math.IsNaN(v) || math.IsInf(v, 0) || v >= math.Exp2(64) || v < 0 {
+			return 0, ConversionUnsupported, fmt.Errorf("cannot coerce float %v to uint: overflow or non-finite", v)
+		}
 		if v < 0 || v != math.Trunc(v) {
 			if lossiness != LossyPermissive {
 				return 0, ConversionUnsupported, fmt.Errorf("cannot safely coerce float %v to uint", v)
 			}
 			return uint64(v), ConversionLossy, nil
-		}
-		if v > float64(math.MaxUint64) {
-			return 0, ConversionUnsupported, fmt.Errorf("cannot coerce float %v to uint: overflow", v)
 		}
 		return uint64(v), ConversionSafeCoerce, nil
 	default:
@@ -662,7 +812,10 @@ func toFloat64(val any, lossiness LossinessPolicy) (float64, ConversionKind, err
 		return float64(v), ConversionLossless, nil
 	case uint64:
 		f := float64(v)
-		if lossiness == LossyStrict && uint64(f) != v {
+		if f >= math.Exp2(64) || uint64(f) != v {
+			if lossiness != LossyStrict {
+				return f, ConversionLossy, nil
+			}
 			return 0, ConversionUnsupported, fmt.Errorf("cannot safely coerce uint64 %d to float64: precision loss", v)
 		}
 		return f, ConversionSafeCoerce, nil
@@ -688,31 +841,4 @@ func mergeKind(a, b ConversionKind) ConversionKind {
 
 func sameNumericFamily(a, b UIRType) bool {
 	return (a.IsInteger() || a.IsFloat()) && (b.IsInteger() || b.IsFloat())
-}
-
-func zeroForType(t UIRType) any {
-	switch t {
-	case TypeNull:
-		return nil
-	case TypeBytes:
-		return []byte{}
-	case TypeString, TypeEnum, TypeTimestamp, TypeDate, TypeTime, TypeDuration, TypeDecimal:
-		return ""
-	case TypeInt32, TypeSInt32, TypeSFixed32:
-		return int32(0)
-	case TypeInt64, TypeSInt64, TypeSFixed64:
-		return int64(0)
-	case TypeUInt32, TypeFixed32:
-		return uint32(0)
-	case TypeUInt64, TypeFixed64:
-		return uint64(0)
-	case TypeFloat32:
-		return float32(0)
-	case TypeFloat64:
-		return float64(0)
-	case TypeBoolean:
-		return false
-	default:
-		return nil
-	}
 }
