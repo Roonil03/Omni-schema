@@ -1,6 +1,6 @@
 # Contributing
 
-Keep test files in your local checkout and include the commands and results in your pull request. A fresh clone omits the test suite. The linked test files come from the last revision that tracked them. Read the [API reference](./API_DOCUMENTATION.md) before changing request handling or a format's supported values.
+Keep test files in your local checkout and include the commands and results in your pull request. A fresh clone omits the test suite. The linked test files come from the last revision that tracked them. Use the [local test guide](./test_context.md) to create tests or recover missing historical test files without overwriting existing work. Read the [API reference](./API_DOCUMENTATION.md) before changing request handling or a format's supported values.
 
 ## Choose a change
 
@@ -36,7 +36,7 @@ Keep unrelated changes out of the pull request [proposed changes submitted for r
 
 ## Write a regression test
 
-A regression test [test that catches a previously observed bug] should fail before the fix and pass after it. Put it beside the affected code in a `*_test.go` file.
+A regression test [test that catches a previously observed bug] should fail before the fix and pass after it. Put it beside the affected code in a `*_test.go` file. Select fixtures, expected values and the test layer using the [test design guidance](./test_context.md#test-at-the-appropriate-layer). Test files are ignored by Git; do not force-add them.
 
 - For decoding or encoding, use [internal/codec](./internal/codec). Assert decoded values, types, and relevant bytes. A successful status or nonempty result alone is insufficient.
 - For HTTP requests, use [cmd/server](./cmd/server). Use `httptest` [Go's tools for testing HTTP handlers] to check response status, headers, and decoded output.
@@ -77,8 +77,10 @@ func TestCBORPreservesReportName(t *testing.T) {
 Run the named test while developing:
 
 ```bash
-go test ./internal/codec -run '^TestCBORPreservesReportName$' -count=1
+go test -v ./internal/codec -run '^TestCBORPreservesReportName$' -count=1
 ```
+
+Confirm the named test appears with a `PASS` result. `[no test files]` and `[no tests to run]` can produce successful exit codes without checking the intended behavior.
 
 Cover normal input and the failure you fixed. For format changes, include empty values, Unicode, numeric limits, nested values, malformed data, and values the target cannot represent. Assert that unsupported values return an error rather than corrupt output. See the [CBOR cases](https://github.com/Roonil03/Omni-schema/blob/63954155e8603384207da36e72c9209a36fabc13/internal/codec/cbor_variations_test.go), [HTTP cases](https://github.com/Roonil03/Omni-schema/blob/63954155e8603384207da36e72c9209a36fabc13/cmd/server/cbor_variations_test.go), and [round-trip tests](https://github.com/Roonil03/Omni-schema/blob/63954155e8603384207da36e72c9209a36fabc13/internal/codec/roundtrip_test.go).
 
@@ -86,7 +88,7 @@ For a new format, update [registration](./internal/codec/registry.go), [identifi
 
 ## Run checks
 
-Run [independent interoperability tests](https://github.com/Roonil03/Omni-schema/blob/63954155e8603384207da36e72c9209a36fabc13/tests/interop/README.md) for changes affecting Protobuf, Avro, Parquet, or HDF5. Keep external test packages isolated from production Go dependencies. Update [OpenAPI](./openapi.json) and the [API reference](./API_DOCUMENTATION.md) when changing HTTP behavior. Run the [container smoke test](./docs/containers.md) for packaging, storage, authentication, or lifecycle changes. See [parser fuzz targets](./docs/conversions.md) and [repeatable benchmarks](./docs/benchmarks.md) for wider coverage.
+Run [independent interoperability tests](https://github.com/Roonil03/Omni-schema/blob/63954155e8603384207da36e72c9209a36fabc13/tests/interop/README.md) for changes affecting Protobuf, Avro, Parquet, or HDF5. Keep external test packages isolated from production Go dependencies. Update [OpenAPI](./openapi.json) and the [API reference](./API_DOCUMENTATION.md) when changing HTTP behavior. Run the [container smoke test](./docs/containers.md) for packaging, storage, authentication, or lifecycle changes. See [parser fuzz targets](./docs/conversions.md) and [repeatable benchmarks](./docs/benchmarks.md) for wider coverage. Before using historical test commands, follow the [local restoration instructions](./test_context.md#start-from-the-checkout) for any missing test files or fixtures.
 
 The race detector requires cgo to be enabled and, on systems other than macOS, a suitable C compiler. See the [Go race detector requirements](https://go.dev/doc/articles/race_detector#Requirements) for supported platforms and Windows compiler requirements.
 
