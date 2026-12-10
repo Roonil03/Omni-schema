@@ -64,13 +64,14 @@ Both use `http://localhost:8080` by default. Set `OMNI_BASE_URL` to this local U
 
 ## Statistics and performance
 
-[![Measurement date](https://img.shields.io/badge/Measured-2026--10--07-lightgrey)](./API_DOCUMENTATION.md#performance-measurements)
-[![Docker HTTP conversion routes](https://img.shields.io/badge/Docker_HTTP_routes-100%2F100_passed-brightgreen)](./API_DOCUMENTATION.md#performance-measurements)
-[![Docker CBOR p50 at concurrency 10](https://img.shields.io/badge/Docker_CBOR_p50_c10-0.660_ms-blue)](./API_DOCUMENTATION.md#performance-measurements)
-[![Docker CBOR p95 at concurrency 10](https://img.shields.io/badge/Docker_CBOR_p95_c10-3.414_ms-blue)](./API_DOCUMENTATION.md#performance-measurements)
-[![Docker CBOR p99 at concurrency 10](https://img.shields.io/badge/Docker_CBOR_p99_c10-6.840_ms-blue)](./API_DOCUMENTATION.md#performance-measurements)
-[![Docker CBOR success](https://img.shields.io/badge/Docker_CBOR_success-100%2F100-brightgreen)](./API_DOCUMENTATION.md#performance-measurements)
-[![Hosted GraphQL p50 at concurrency 10](https://img.shields.io/badge/Hosted_GraphQL_p50_c10-268.182_ms-blue)](./API_DOCUMENTATION.md#performance-measurements)
-[![Hosted GraphQL p95 at concurrency 10](https://img.shields.io/badge/Hosted_GraphQL_p95_c10-778.669_ms-blue)](./API_DOCUMENTATION.md#performance-measurements)
-[![Hosted GraphQL success](https://img.shields.io/badge/Hosted_GraphQL_success-30%2F30-brightgreen)](./API_DOCUMENTATION.md#performance-measurements)
-[![CBOR codec round trip](https://img.shields.io/badge/CBOR_codec_round_trip-1259_ns%2Fop-blue)](./API_DOCUMENTATION.md#performance-measurements)
+[![Docker routes passed: 100 of 100](https://img.shields.io/badge/Docker_routes-100%2F100_passed-16835D)](./API_DOCUMENTATION.md#complete-conversion-matrix-100-pairwise-routes)
+[![CBOR round trip: 2,153 ns per operation](https://img.shields.io/badge/CBOR_round_trip-2%2C153_ns%2Fop-2563EB)](./API_DOCUMENTATION.md#performance-measurements)
+
+HTTP response times with 10 concurrent requests
+
+| Environment | Conversion | Success | Median | p95 | p99 |
+| :--- | :--- | ---: | ---: | ---: | ---: |
+| Docker ![Measured December 10, 2026](https://img.shields.io/badge/2026--12--10-64748B) | JSON → CBOR | 100/100 | 1.334 ms | 4.904 ms | 5.811 ms |
+| Render ![Measured October 7, 2026](https://img.shields.io/badge/2026--10--07-64748B) | JSON → GraphQL | 30/30 | 268.182 ms | 778.669 ms | Unreported |
+
+[Measurement method and previous results](./API_DOCUMENTATION.md#performance-measurements)

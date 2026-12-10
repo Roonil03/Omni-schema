@@ -373,18 +373,32 @@ The image runs as UID/GID `65532:65532` and includes a shell-free readiness prob
 
 ## Performance measurements
 
-The README badges report small-payload samples recorded in the [measurement notes](https://github.com/Roonil03/Omni-schema/blob/54b06cde4518cca5b0748dc34d153c70c62dcfcb/README.md). They are not production capacity guarantees or current hosted availability checks.
+The [README](./README.md#statistics-and-performance) shows HTTP times for two different conversions. Each sample used `{"name":"Ada","id":42,"ok":true}`, a reused HTTP client and batches of 10 concurrent requests. Timing ends after the client reads the full response body. The median, p95 and p99 show how long 50%, 95% and 99% of requests took to finish.
 
-HTTP samples use `{"name":"Ada","id":42,"ok":true}`, a reused client, and 10 concurrent requests. Docker JSON to CBOR uses three warm-up requests and 100 measured requests. Hosted JSON to GraphQL uses one warm-up request and 30 measured requests. Times include the complete response body.
+### Docker results
 
-p50 means half of requests finished within that time. p95 and p99 cover 95 and 99 percent. The Docker values are 0.660 ms, 3.414 ms, and 6.840 ms. Hosted p50 and p95 are 268.182 ms and 778.669 ms. The success badges report 100/100 and 30/30.
+The [Compose gateway](./Docker/docker-compose.yml) passed all 100 ordered format pairs in the [HTTP matrix](https://github.com/Roonil03/Omni-schema/blob/63954155e8603384207da36e72c9209a36fabc13/cmd/server/morph_matrix_test.go). The timing run used a fresh container, three warm-up requests and ten batches of ten requests to `POST /morph/json/cbor`. All 100 measured responses returned HTTP 200 and the expected CBOR fields. The client used the 50th, 95th and 99th sorted times.
 
-The CBOR benchmark [timed repeated code execution] encodes and decodes the same object without HTTP or network time. It ran in Go 1.25 on Linux/amd64 in Docker on an Intel i9-11900H. Three runs measured 1,177, 1,342, and 1,259 ns/op; the badge uses the median, 1,259 ns/op. Each run used 1,504 bytes and 31 allocations. Reproduce with:
+| Docker measurement | [Previous sample](https://github.com/Roonil03/Omni-schema/blob/a16c83680d36f95b486b7273c47c08562c9436d0/API_DOCUMENTATION.md#performance-measurements) | [Retested code](https://github.com/Roonil03/Omni-schema/tree/a16c83680d36f95b486b7273c47c08562c9436d0) |
+| :--- | ---: | ---: |
+| JSON → CBOR median | 0.660 ms | 1.334 ms |
+| JSON → CBOR p95 | 3.414 ms | 4.904 ms |
+| JSON → CBOR p99 | 6.840 ms | 5.811 ms |
+| CBOR encode and decode | 1,259 ns/op | 2,153 ns/op |
+| Memory allocated per round trip | 1,504 bytes | 1,792 bytes |
+| Allocations per round trip | 31 | 32 |
+
+The [CBOR benchmark](https://github.com/Roonil03/Omni-schema/blob/63954155e8603384207da36e72c9209a36fabc13/internal/codec/cbor_test.go) encodes and decodes the same record in memory. Three runs in Docker with Go 1.25 on Linux/amd64 and an Intel i9-11900H measured 2,176, 2,148 and 2,153 nanoseconds per operation. The table uses the median. Machine load and client timing can affect these small samples.
+
+Follow the [local test guide](./test_context.md#start-from-the-checkout) to restore `internal/codec/cbor_test.go` and its helper files `internal/codec/matrix_test.go` and `internal/codec/roundtrip_test.go`. Run this command from the repository root in Bash.
 
 ```bash
-go test ./internal/codec -run '^$' -bench BenchmarkCBORRoundTrip -benchmem -count=3
+docker run --rm -v "$PWD:/app:ro" -w /app golang:1.25 \
+  go test ./internal/codec -run '^$' -bench '^BenchmarkCBORRoundTrip$' -benchmem -count=3
 ```
 
-See [benchmark code](https://github.com/Roonil03/Omni-schema/blob/63954155e8603384207da36e72c9209a36fabc13/internal/codec/cbor_test.go), [HTTP route tests](https://github.com/Roonil03/Omni-schema/blob/63954155e8603384207da36e72c9209a36fabc13/cmd/server/morph_matrix_test.go), and [contributor testing instructions](./CONTRIBUTING.md#run-checks).
+### Hosted results
+
+The [historical Render sample](https://github.com/Roonil03/Omni-schema/blob/54b06cde4518cca5b0748dc34d153c70c62dcfcb/README.md) used one warm-up request and 30 measured requests to `POST /morph/json/graphql`. All 30 succeeded. Median latency was 268.182 ms and p95 was 778.669 ms. The Docker retest covered local requests only.
 
 [README](./README.md) · [Credits](./Credits.md) · [Contributing](./CONTRIBUTING.md)
